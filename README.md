@@ -5,6 +5,9 @@ Lightweight self-hosted sync server for Obsidian vaults stored directly as plain
 - **Direct folder truth:** notes and attachments stay ordinary files on disk so scripts, editors, and backups work directly on the vault folder.
 - **Short REST API (`/api/v1/`):** built for mobile sleep/wake reliability and Cloudflare Tunnel's 100-second timeout.
 - **Compact multi-arch Docker image:** `linux/amd64` and `linux/arm64` (4K and 16K memory page compatible, e.g. Raspberry Pi 4/5 and Asahi Linux), distroless runtime, bundled SQLite WAL.
+- **Obsidian client plugin:** [PlainSync for Obsidian](https://github.com/leftdima/plainsync-obsidian) (desktop & mobile).
+
+> **Back up your vault first:** before pointing PlainSync at an existing Obsidian vault folder for the first time, make a complete backup copy of your vault.
 
 ## Quick start (2 minutes)
 
