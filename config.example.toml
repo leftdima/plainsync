@@ -1,5 +1,5 @@
 # PlainSync server configuration example.
-# Pass via `--config /path/to/config.toml` or env `PLAINSYNC_CONFIG`.
+# Config lookup order: --config <path> -> PLAINSYNC_CONFIG -> ./config.toml -> <exe_dir>/config.toml.
 
 # Address and port to bind HTTP server.
 listen_addr = "127.0.0.1:8787"
@@ -10,11 +10,17 @@ db_path = "/var/lib/plainsync/plainsync.db"
 # Maximum allowed file size in bytes (default: 90 MiB, safely under Cloudflare's 100 MiB limit).
 max_file_size_bytes = 94371840
 
-# Retention period in days for overwritten/deleted files in .sync-trash (0 disables automatic cleanup).
+# Retention period in days for overwritten/deleted files in .sync-trash.
+# 0 disables trash completely (files are not copied to .sync-trash; existing .sync-trash is untouched).
 trash_ttl_days = 30
 
 # Maximum number of concurrent file I/O operations (default: 16).
+# Preset hints: Raspberry Pi / low-RAM = 8..16; desktop / fast NVMe = 32..64.
 max_concurrent_io = 16
+
+# Maximum Tokio blocking thread pool size for disk/SQLite work (default: 4, overridden by PLAINSYNC_MAX_BLOCKING_THREADS).
+# Preset hints: Raspberry Pi = 4; desktop / powerful server = 16..32.
+max_blocking_threads = 4
 
 # Interval in seconds between periodic full vault rescans (default: 60).
 rescan_interval_secs = 60
@@ -40,8 +46,11 @@ ignore = [
 [[vaults]]
 id = "main"
 path = "/data/vaults/main"
-# Optional custom trash directory; defaults to "<path>/.sync-trash".
+# Optional per-vault overrides (inherit global values when omitted):
 # trash_dir = "/data/trash/main"
+# ignore = ["private/", "*.draft"]   # merged with global + built-in ignore rules
+# max_file_size_bytes = 52428800     # per-vault size limit (also reported by /api/v1/info)
+# trash_ttl_days = 0                 # 0 disables .sync-trash for this vault
 
 # [[vaults]]
 # id = "work"

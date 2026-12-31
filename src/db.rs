@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,12 @@ pub struct DeviceToken {
     pub vault_id: String,
     pub name: String,
     pub token_sha256: [u8; 32],
+}
+
+pub struct DeviceTokensSnapshot {
+    pub check_seq: u64,
+    pub version: (i64, u64),
+    pub tokens: Vec<DeviceToken>,
 }
 
 #[derive(Debug, Clone)]
@@ -219,6 +226,8 @@ fn publish_seq(watchers: &mut HashMap<String, watch::Sender<i64>>, vault_id: &st
 pub struct Database {
     conn: Mutex<Connection>,
     seq_watchers: Mutex<HashMap<String, watch::Sender<i64>>>,
+    local_token_epoch: AtomicU64,
+    token_check_seq: AtomicU64,
 }
 
 impl Database {
@@ -293,24 +302,54 @@ impl Database {
         Ok(Self {
             conn: Mutex::new(conn),
             seq_watchers: Mutex::new(HashMap::new()),
+            local_token_epoch: AtomicU64::new(0),
+            token_check_seq: AtomicU64::new(0),
         })
     }
 
     pub fn device_tokens(&self) -> Result<Vec<DeviceToken>, String> {
         let conn = self.lock_conn();
-        let mut statement = conn
-            .prepare("SELECT vault_id, name, token_sha256 FROM device_tokens")
-            .map_err(|e| format!("failed to query device tokens: {e}"))?;
-        statement
-            .query_map([], |row| {
-                Ok(DeviceToken {
-                    vault_id: row.get(0)?,
-                    name: row.get(1)?,
-                    token_sha256: row.get(2)?,
-                })
-            })
-            .and_then(|rows| rows.collect())
-            .map_err(|e| format!("failed to read device tokens: {e}"))
+        query_device_tokens(&conn)
+    }
+
+    /// Reads current SQLite `PRAGMA data_version` + local token epoch and all device tokens.
+    pub fn device_tokens_versioned(&self) -> Result<DeviceTokensSnapshot, String> {
+        let conn = self.lock_conn();
+        let data_version: i64 = conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|e| format!("failed to query PRAGMA data_version: {e}"))?;
+        let local_epoch = self.local_token_epoch.load(Ordering::Acquire);
+        let tokens = query_device_tokens(&conn)?;
+        let check_seq = self.token_check_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok(DeviceTokensSnapshot {
+            check_seq,
+            version: (data_version, local_epoch),
+            tokens,
+        })
+    }
+
+    /// Checks `PRAGMA data_version` (cross-connection changes) and local token epoch (same-connection
+    /// changes) on one locked SQLite connection; reloads device tokens only when the version changed.
+    pub fn device_tokens_if_changed(
+        &self,
+        last_version: (i64, u64),
+    ) -> Result<Option<DeviceTokensSnapshot>, String> {
+        let conn = self.lock_conn();
+        let data_version: i64 = conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|e| format!("failed to query PRAGMA data_version: {e}"))?;
+        let local_epoch = self.local_token_epoch.load(Ordering::Acquire);
+        let version = (data_version, local_epoch);
+        if version == last_version {
+            return Ok(None);
+        }
+        let tokens = query_device_tokens(&conn)?;
+        let check_seq = self.token_check_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok(Some(DeviceTokensSnapshot {
+            check_seq,
+            version,
+            tokens,
+        }))
     }
 
     pub fn add_device_token(&self, vault: &str, name: &str, hash: &[u8; 32]) -> Result<(), String> {
@@ -327,6 +366,7 @@ impl Database {
                 "device {name:?} in vault {vault:?} already has a token; revoke it first"
             ));
         }
+        self.local_token_epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -336,14 +376,19 @@ impl Database {
         name: &str,
         hash: Option<&[u8; 32]>,
     ) -> Result<bool, String> {
-        self.lock_conn()
+        let removed = self
+            .lock_conn()
             .execute(
                 "DELETE FROM device_tokens WHERE vault_id = ?1 AND name = ?2
                  AND (?3 IS NULL OR token_sha256 = ?3)",
                 params![vault, name, hash.map(|value| value.as_slice())],
             )
             .map(|count| count != 0)
-            .map_err(|e| format!("failed to revoke device token: {e}"))
+            .map_err(|e| format!("failed to revoke device token: {e}"))?;
+        if removed {
+            self.local_token_epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(removed)
     }
 
     pub fn subscribe_seq(&self, vault_id: &str) -> Result<watch::Receiver<i64>, String> {
@@ -578,6 +623,22 @@ impl Database {
     fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+fn query_device_tokens(conn: &Connection) -> Result<Vec<DeviceToken>, String> {
+    let mut statement = conn
+        .prepare("SELECT vault_id, name, token_sha256 FROM device_tokens")
+        .map_err(|e| format!("failed to query device tokens: {e}"))?;
+    statement
+        .query_map([], |row| {
+            Ok(DeviceToken {
+                vault_id: row.get(0)?,
+                name: row.get(1)?,
+                token_sha256: row.get(2)?,
+            })
+        })
+        .and_then(|rows| rows.collect())
+        .map_err(|e| format!("failed to read device tokens: {e}"))
 }
 
 #[allow(clippy::too_many_arguments)]

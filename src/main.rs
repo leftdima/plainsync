@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs}
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
@@ -32,13 +32,13 @@ struct Cli {
 enum Commands {
     /// Start the HTTP sync server and live filesystem watcher.
     Serve {
-        /// Path to TOML config file (falls back to PLAINSYNC_CONFIG env var).
+        /// Path to TOML config file (falls back to PLAINSYNC_CONFIG, ./config.toml, <exe_dir>/config.toml).
         #[arg(long)]
         config: Option<PathBuf>,
     },
     /// Run a manual vault rescan against disk (e.g. to confirm a mass deletion).
     Rescan {
-        /// Path to TOML config file (falls back to PLAINSYNC_CONFIG env var).
+        /// Path to TOML config file (falls back to PLAINSYNC_CONFIG, ./config.toml, <exe_dir>/config.toml).
         #[arg(long)]
         config: Option<PathBuf>,
         /// Vault ID to rescan (omit to rescan all configured vaults).
@@ -53,7 +53,7 @@ enum Commands {
         /// Full HTTP URL to probe (defaults to listen_addr from config or http://127.0.0.1:8787/healthz).
         #[arg(long)]
         url: Option<String>,
-        /// Optional TOML config file (or PLAINSYNC_CONFIG env var) to derive port when --url is omitted.
+        /// Optional TOML config file (or PLAINSYNC_CONFIG / auto-discovered config.toml) to derive port.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Connect and read timeout in seconds.
@@ -79,7 +79,7 @@ enum TokenAction {
         server_url: Option<String>,
         #[arg(long)]
         local_url: Option<String>,
-        /// Path to the running server's TOML config (or PLAINSYNC_CONFIG).
+        /// Path to TOML config file (falls back to PLAINSYNC_CONFIG, ./config.toml, <exe_dir>/config.toml).
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -89,14 +89,13 @@ enum TokenAction {
         vault: String,
         #[arg(long)]
         device: String,
-        /// Path to the running server's TOML config (or PLAINSYNC_CONFIG).
+        /// Path to TOML config file (falls back to PLAINSYNC_CONFIG, ./config.toml, <exe_dir>/config.toml).
         #[arg(long)]
         config: Option<PathBuf>,
     },
 }
 
 const DEFAULT_WORKER_THREADS: usize = 2;
-const MAX_BLOCKING_THREADS: usize = 4;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -160,25 +159,21 @@ fn main() -> ExitCode {
             allow_mass_delete,
         } => {
             init_tracing();
-            let config_path = match resolve_config_path(config) {
-                Ok(p) => p,
+            let (cfg, max_blocking_threads) = match load_runtime_config(config) {
+                Ok(pair) => pair,
                 Err(err) => {
                     eprintln!("error: {err}");
                     return ExitCode::FAILURE;
                 }
             };
-            let rt = match build_runtime() {
+            let rt = match build_runtime(max_blocking_threads) {
                 Ok(rt) => rt,
                 Err(err) => {
                     eprintln!("error: {err}");
                     return ExitCode::FAILURE;
                 }
             };
-            if let Err(err) = rt.block_on(run_rescan(
-                &config_path,
-                vault.as_deref(),
-                allow_mass_delete,
-            )) {
+            if let Err(err) = rt.block_on(run_rescan(cfg, vault.as_deref(), allow_mass_delete)) {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
@@ -186,21 +181,21 @@ fn main() -> ExitCode {
         }
         Commands::Serve { config } => {
             init_tracing();
-            let config_path = match resolve_config_path(config) {
-                Ok(p) => p,
+            let (cfg, max_blocking_threads) = match load_runtime_config(config) {
+                Ok(pair) => pair,
                 Err(err) => {
                     eprintln!("error: {err}");
                     return ExitCode::FAILURE;
                 }
             };
-            let rt = match build_runtime() {
+            let rt = match build_runtime(max_blocking_threads) {
                 Ok(rt) => rt,
                 Err(err) => {
                     eprintln!("error: {err}");
                     return ExitCode::FAILURE;
                 }
             };
-            if let Err(err) = rt.block_on(run_server(&config_path)) {
+            if let Err(err) = rt.block_on(run_server(cfg)) {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
@@ -209,15 +204,32 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_worker_threads(raw: Option<&str>) -> Result<usize, String> {
+fn load_runtime_config(cli_path: Option<PathBuf>) -> Result<(Config, usize), String> {
+    let config_path = resolve_config_path(cli_path)?;
+    let config = Config::load(&config_path)?;
+    let max_blocking = resolve_max_blocking_threads(config.max_blocking_threads)?;
+    Ok((config, max_blocking))
+}
+
+fn parse_positive_threads(
+    var_name: &str,
+    raw: Option<&str>,
+    default: usize,
+) -> Result<usize, String> {
     match raw {
-        None => Ok(DEFAULT_WORKER_THREADS),
+        None => {
+            if default < 1 {
+                return Err(format!("{var_name} must be >= 1, got {default}"));
+            }
+            Ok(default)
+        }
         Some(value) => {
-            let n: usize = value.trim().parse().map_err(|_| {
-                format!("invalid TOKIO_WORKER_THREADS {value:?}: expected an integer >= 1")
-            })?;
+            let n: usize = value
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid {var_name} {value:?}: expected an integer >= 1"))?;
             if n < 1 {
-                return Err(format!("TOKIO_WORKER_THREADS must be >= 1, got {n}"));
+                return Err(format!("{var_name} must be >= 1, got {n}"));
             }
             Ok(n)
         }
@@ -226,7 +238,9 @@ fn parse_worker_threads(raw: Option<&str>) -> Result<usize, String> {
 
 fn resolve_worker_threads() -> Result<usize, String> {
     match std::env::var("TOKIO_WORKER_THREADS") {
-        Ok(val) => parse_worker_threads(Some(&val)),
+        Ok(val) => {
+            parse_positive_threads("TOKIO_WORKER_THREADS", Some(&val), DEFAULT_WORKER_THREADS)
+        }
         Err(std::env::VarError::NotPresent) => Ok(DEFAULT_WORKER_THREADS),
         Err(std::env::VarError::NotUnicode(_)) => {
             Err("TOKIO_WORKER_THREADS must be valid UTF-8".to_string())
@@ -234,24 +248,67 @@ fn resolve_worker_threads() -> Result<usize, String> {
     }
 }
 
-fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
+fn resolve_max_blocking_threads(config_value: usize) -> Result<usize, String> {
+    match std::env::var("PLAINSYNC_MAX_BLOCKING_THREADS") {
+        Ok(val) if !val.trim().is_empty() => {
+            parse_positive_threads("PLAINSYNC_MAX_BLOCKING_THREADS", Some(&val), config_value)
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => {
+            parse_positive_threads("max_blocking_threads", None, config_value)
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("PLAINSYNC_MAX_BLOCKING_THREADS must be valid UTF-8".to_string())
+        }
+    }
+}
+
+fn build_runtime(max_blocking_threads: usize) -> Result<tokio::runtime::Runtime, String> {
     let worker_threads = resolve_worker_threads()?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
-        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .max_blocking_threads(max_blocking_threads)
         .enable_all()
         .build()
         .map_err(|e| format!("failed to build tokio runtime: {e}"))
 }
 
 fn resolve_config_path(cli_path: Option<PathBuf>) -> Result<PathBuf, String> {
-    cli_path
-        .or_else(|| {
-            std::env::var_os("PLAINSYNC_CONFIG")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .ok_or_else(|| "pass --config <path> or set PLAINSYNC_CONFIG".to_string())
+    let env_path = std::env::var_os("PLAINSYNC_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    resolve_config_path_with(cli_path, env_path, &cwd, exe_dir.as_deref())
+}
+
+fn resolve_config_path_with(
+    cli_path: Option<PathBuf>,
+    env_path: Option<PathBuf>,
+    cwd: &Path,
+    exe_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = cli_path {
+        return Ok(path);
+    }
+    if let Some(path) = env_path {
+        return Ok(path);
+    }
+    let cwd_candidate = cwd.join("config.toml");
+    if cwd_candidate.exists() {
+        return Ok(cwd_candidate);
+    }
+    if let Some(dir) = exe_dir {
+        let exe_candidate = dir.join("config.toml");
+        if exe_candidate.exists() {
+            return Ok(exe_candidate);
+        }
+    }
+    Err(
+        "config file not found; pass --config <path>, set PLAINSYNC_CONFIG, or place config.toml in the current directory or next to the binary"
+            .to_string(),
+    )
 }
 
 fn init_tracing() {
@@ -264,11 +321,10 @@ fn init_tracing() {
 }
 
 async fn run_rescan(
-    config_path: &Path,
+    config: Config,
     target_vault: Option<&str>,
     allow_mass_delete: bool,
 ) -> Result<(), String> {
-    let config = Config::load(config_path)?;
     let db = Arc::new(Database::open(&config.db_path)?);
 
     let vault_ids: Vec<String> = match target_vault {
@@ -326,8 +382,7 @@ async fn run_rescan(
     Ok(())
 }
 
-async fn run_server(config_path: &Path) -> Result<(), String> {
-    let config = Config::load(config_path)?;
+async fn run_server(config: Config) -> Result<(), String> {
     let db = Arc::new(Database::open(&config.db_path)?);
 
     let mut vault_ids: Vec<String> = config.vaults.keys().cloned().collect();
@@ -343,13 +398,15 @@ async fn run_server(config_path: &Path) -> Result<(), String> {
             root = %vault.root.display(),
             "vault initialized"
         );
-        match cleanup_expired_trash(&vault.root, &vault.trash_dir, config.trash_ttl_days) {
-            Ok(removed) if removed > 0 => {
-                tracing::info!(vault = %vault.id, removed, "cleaned expired trash entries");
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(vault = %vault.id, error = ?e, "trash cleanup failed");
+        if vault.trash_ttl_days > 0 {
+            match cleanup_expired_trash(&vault.root, &vault.trash_dir, vault.trash_ttl_days) {
+                Ok(removed) if removed > 0 => {
+                    tracing::info!(vault = %vault.id, removed, "cleaned expired trash entries");
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(vault = %vault.id, error = ?e, "trash cleanup failed");
+                }
             }
         }
     }
@@ -379,15 +436,12 @@ async fn run_server(config_path: &Path) -> Result<(), String> {
     }
 
     let app = router(state.clone());
-    #[cfg(unix)]
-    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-        .map_err(|e| format!("failed to register SIGHUP handler: {e}"))?;
     let listener = TcpListener::bind(listen_addr)
         .await
         .map_err(|e| format!("failed to bind {listen_addr}: {e}"))?;
     tracing::info!(%listen_addr, "plainsync listening");
 
-    let bg = BackgroundHandle::start(state.clone());
+    let bg = BackgroundHandle::start(state);
     let shutdown_tx = bg.shutdown_sender();
 
     let serve_res = axum::serve(
@@ -395,21 +449,6 @@ async fn run_server(config_path: &Path) -> Result<(), String> {
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        #[cfg(unix)]
-        {
-            let shutdown = shutdown_signal();
-            tokio::pin!(shutdown);
-            loop {
-                tokio::select! {
-                    () = &mut shutdown => break,
-                    Some(()) = hangup.recv() => match state.reload_devices() {
-                        Ok(devices) => tracing::info!(devices, "reloaded device tokens"),
-                        Err(error) => tracing::warn!(%error, "failed to reload device tokens"),
-                    },
-                }
-            }
-        }
-        #[cfg(not(unix))]
         shutdown_signal().await;
         let _ = shutdown_tx.send(true);
     })
@@ -432,96 +471,28 @@ async fn run_server(config_path: &Path) -> Result<(), String> {
     serve_res
 }
 
-#[cfg(target_os = "linux")]
-fn running_server_config(path: Option<PathBuf>) -> Result<Config, String> {
-    use std::os::unix::fs::MetadataExt;
-
-    let server = std::fs::metadata("/proc/1/exe").ok();
-    let service_running = server.is_some_and(|server| {
-        std::fs::metadata("/proc/self/exe")
-            .is_ok_and(|cli| cli.dev() == server.dev() && cli.ino() == server.ino())
-    });
-    if std::process::id() == 1 || !service_running {
-        return Err("run this command with docker exec in the running PlainSync container".into());
-    }
-
-    let config = Config::load(&resolve_config_path(path)?)?;
-    probe_http(
-        &local_http_url(config.listen_addr, "/healthz"),
-        None,
-        Duration::from_secs(2),
-    )?;
-    if !config.db_path.is_file() {
-        return Err("the running server's SQLite database was not found".into());
-    }
-    Ok(config)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn running_server_config(_path: Option<PathBuf>) -> Result<Config, String> {
-    Err("live device management requires the Linux PlainSync container".into())
-}
-
-fn signal_device_reload() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        // The CLI verified that PID 1 runs the same PlainSync executable.
-        if unsafe { libc::kill(1, libc::SIGHUP) } == 0 {
-            return Ok(());
-        }
-        Err(format!(
-            "failed to signal PlainSync: {}",
-            std::io::Error::last_os_error()
-        ))
-    }
-    #[cfg(not(target_os = "linux"))]
-    Err("live device management requires the Linux PlainSync container".into())
-}
-
 fn activate_device(
     config: Option<PathBuf>,
     vault: &str,
     name: &str,
     generated: &GeneratedToken,
 ) -> Result<(), String> {
-    let config = running_server_config(config)?;
+    let config = Config::load(&resolve_config_path(config)?)?;
     if !config.vaults.contains_key(vault) {
         return Err(format!("unknown vault {vault:?}"));
     }
     let db = Database::open(&config.db_path)?;
-    db.add_device_token(vault, name, &generated.token_sha256)?;
-    let confirm = signal_device_reload().and_then(|()| {
-        let url = local_http_url(config.listen_addr, "/api/v1/info");
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            match probe_http(&url, Some(&generated.token), Duration::from_millis(300)) {
-                Ok(()) => break Ok(()),
-                Err(error) if Instant::now() >= deadline => break Err(error),
-                Err(_) => std::thread::sleep(Duration::from_millis(250)),
-            }
-        }
-    });
-
-    if let Err(error) = confirm {
-        db.remove_device_token(vault, name, Some(&generated.token_sha256))
-            .map_err(|cleanup| {
-                format!("activation failed: {error}; token cleanup failed: {cleanup}")
-            })?;
-        signal_device_reload().map_err(|reload| {
-            format!("activation failed: {error}; reload after cleanup failed: {reload}")
-        })?;
-        return Err(format!("activation failed, token removed: {error}"));
-    }
-    Ok(())
+    db.ensure_vault(vault)?;
+    db.add_device_token(vault, name, &generated.token_sha256)
 }
 
 fn revoke_device(config: Option<PathBuf>, vault: &str, name: &str) -> Result<(), String> {
-    let config = running_server_config(config)?;
+    let config = Config::load(&resolve_config_path(config)?)?;
     let db = Database::open(&config.db_path)?;
     if !db.remove_device_token(vault, name, None)? {
         return Err(format!("no token for device {name:?} in vault {vault:?}"));
     }
-    signal_device_reload().map_err(|e| format!("token removed from SQLite but reload failed: {e}"))
+    Ok(())
 }
 
 fn local_http_url(addr: SocketAddr, path: &str) -> String {
@@ -550,10 +521,10 @@ fn run_healthcheck(
             local_http_url(addr, "/healthz")
         }
     };
-    probe_http(&target_url, None, timeout)
+    probe_http(&target_url, timeout)
 }
 
-fn probe_http(target_url: &str, token: Option<&str>, timeout: Duration) -> Result<(), String> {
+fn probe_http(target_url: &str, timeout: Duration) -> Result<(), String> {
     let (host_port, host_header, path) = parse_http_url(target_url)?;
     let addrs: Vec<SocketAddr> = host_port
         .to_socket_addrs()
@@ -590,12 +561,8 @@ fn probe_http(target_url: &str, token: Option<&str>, timeout: Duration) -> Resul
 
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
     )
-    .and_then(|()| match token {
-        Some(token) => write!(stream, "Authorization: Bearer {token}\r\n\r\n"),
-        None => stream.write_all(b"\r\n"),
-    })
     .map_err(|e| format!("failed to send request: {e}"))?;
 
     let mut status_line = String::new();
@@ -669,6 +636,7 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plainsync::token::{hex_encode, random_bytes};
 
     #[test]
     fn parses_http_healthcheck_urls() {
@@ -693,13 +661,73 @@ mod tests {
     }
 
     #[test]
-    fn parses_tokio_worker_threads() {
-        assert_eq!(parse_worker_threads(None).unwrap(), DEFAULT_WORKER_THREADS);
-        assert_eq!(parse_worker_threads(Some("1")).unwrap(), 1);
-        assert_eq!(parse_worker_threads(Some(" 4 ")).unwrap(), 4);
-        assert!(parse_worker_threads(Some("0")).is_err());
-        assert!(parse_worker_threads(Some("-1")).is_err());
-        assert!(parse_worker_threads(Some("abc")).is_err());
-        assert!(parse_worker_threads(Some("")).is_err());
+    fn parses_thread_counts() {
+        assert_eq!(
+            parse_positive_threads("TOKIO_WORKER_THREADS", None, DEFAULT_WORKER_THREADS).unwrap(),
+            DEFAULT_WORKER_THREADS
+        );
+        assert_eq!(
+            parse_positive_threads("TOKIO_WORKER_THREADS", Some("1"), DEFAULT_WORKER_THREADS)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            parse_positive_threads("PLAINSYNC_MAX_BLOCKING_THREADS", Some(" 16 "), 4).unwrap(),
+            16
+        );
+        assert!(parse_positive_threads("TOKIO_WORKER_THREADS", Some("0"), 2).is_err());
+        assert!(parse_positive_threads("PLAINSYNC_MAX_BLOCKING_THREADS", Some("0"), 4).is_err());
+        assert!(parse_positive_threads("PLAINSYNC_MAX_BLOCKING_THREADS", None, 0).is_err());
+        assert!(parse_positive_threads("TOKIO_WORKER_THREADS", Some("-1"), 2).is_err());
+        assert!(parse_positive_threads("TOKIO_WORKER_THREADS", Some("abc"), 2).is_err());
+        assert!(parse_positive_threads("TOKIO_WORKER_THREADS", Some(""), 2).is_err());
+    }
+
+    #[test]
+    fn resolves_config_path_priority_cli_env_cwd_exe() {
+        let base = std::env::temp_dir().join(format!(
+            "plainsync-cfg-resolve-{}",
+            hex_encode(&random_bytes::<6>().unwrap())
+        ));
+        let cwd = base.join("cwd");
+        let exe_dir = base.join("bin");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        // 1. None found -> error.
+        assert!(resolve_config_path_with(None, None, &cwd, Some(&exe_dir)).is_err());
+
+        // 2. Exe dir fallback works when cwd has no config.toml.
+        let exe_cfg = exe_dir.join("config.toml");
+        std::fs::write(&exe_cfg, "").unwrap();
+        assert_eq!(
+            resolve_config_path_with(None, None, &cwd, Some(&exe_dir)).unwrap(),
+            exe_cfg
+        );
+
+        // 3. CWD config.toml takes precedence over exe_dir.
+        let cwd_cfg = cwd.join("config.toml");
+        std::fs::write(&cwd_cfg, "").unwrap();
+        assert_eq!(
+            resolve_config_path_with(None, None, &cwd, Some(&exe_dir)).unwrap(),
+            cwd_cfg
+        );
+
+        // 4. Env overrides cwd and exe_dir.
+        let env_cfg = base.join("env.toml");
+        assert_eq!(
+            resolve_config_path_with(None, Some(env_cfg.clone()), &cwd, Some(&exe_dir)).unwrap(),
+            env_cfg
+        );
+
+        // 5. CLI --config overrides everything.
+        let cli_cfg = base.join("cli.toml");
+        assert_eq!(
+            resolve_config_path_with(Some(cli_cfg.clone()), Some(env_cfg), &cwd, Some(&exe_dir))
+                .unwrap(),
+            cli_cfg
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -12,6 +12,7 @@ pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8787";
 pub const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 90 * 1024 * 1024; // 90 MiB
 pub const DEFAULT_TRASH_TTL_DAYS: u64 = 30;
 pub const DEFAULT_MAX_CONCURRENT_IO: usize = 16;
+pub const DEFAULT_MAX_BLOCKING_THREADS: usize = 4;
 pub const DEFAULT_RESCAN_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_WATCHER_DEBOUNCE_MS: u64 = 400;
 pub const DEFAULT_MASS_DELETE_THRESHOLD_PERCENT: u8 = 30;
@@ -29,6 +30,8 @@ struct RawConfig {
     trash_ttl_days: u64,
     #[serde(default = "default_max_concurrent_io")]
     max_concurrent_io: usize,
+    #[serde(default = "default_max_blocking_threads")]
+    max_blocking_threads: usize,
     #[serde(default = "default_rescan_interval_secs")]
     rescan_interval_secs: u64,
     #[serde(default = "default_watcher_debounce_ms")]
@@ -48,7 +51,14 @@ struct RawConfig {
 struct RawVault {
     id: String,
     path: PathBuf,
+    #[serde(default)]
     trash_dir: Option<PathBuf>,
+    #[serde(default)]
+    ignore: Vec<String>,
+    #[serde(default)]
+    max_file_size_bytes: Option<u64>,
+    #[serde(default)]
+    trash_ttl_days: Option<u64>,
 }
 
 fn default_listen_addr() -> String {
@@ -65,6 +75,10 @@ fn default_trash_ttl_days() -> u64 {
 
 fn default_max_concurrent_io() -> usize {
     DEFAULT_MAX_CONCURRENT_IO
+}
+
+fn default_max_blocking_threads() -> usize {
+    DEFAULT_MAX_BLOCKING_THREADS
 }
 
 fn default_rescan_interval_secs() -> u64 {
@@ -108,6 +122,9 @@ pub struct VaultConfig {
     pub id: String,
     pub root: PathBuf,
     pub trash_dir: PathBuf,
+    pub ignore: IgnoreRules,
+    pub max_file_size_bytes: u64,
+    pub trash_ttl_days: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +134,7 @@ pub struct Config {
     pub max_file_size_bytes: u64,
     pub trash_ttl_days: u64,
     pub max_concurrent_io: usize,
+    pub max_blocking_threads: usize,
     pub rescan_interval_secs: u64,
     pub watcher_debounce_ms: u64,
     pub mass_delete_threshold_percent: u8,
@@ -151,6 +169,9 @@ impl Config {
         if raw.max_concurrent_io == 0 {
             return Err("max_concurrent_io must be > 0".into());
         }
+        if raw.max_blocking_threads == 0 {
+            return Err("max_blocking_threads must be >= 1".into());
+        }
         if raw.rescan_interval_secs == 0 {
             return Err("rescan_interval_secs must be > 0".into());
         }
@@ -164,6 +185,8 @@ impl Config {
             return Err("at least one [[vaults]] entry is required".into());
         }
 
+        let ignore = IgnoreRules::new(&raw.ignore)?;
+
         let mut vaults = HashMap::with_capacity(raw.vaults.len());
         let mut vault_order: Vec<(String, PathBuf, PathBuf)> = Vec::with_capacity(raw.vaults.len());
 
@@ -174,6 +197,20 @@ impl Config {
             if vaults.contains_key(&v.id) {
                 return Err(format!("duplicate vault id {:?}", v.id));
             }
+            let max_file_size_bytes = v.max_file_size_bytes.unwrap_or(raw.max_file_size_bytes);
+            if max_file_size_bytes == 0 {
+                return Err(format!("vault {:?} max_file_size_bytes must be > 0", v.id));
+            }
+            let trash_ttl_days = v.trash_ttl_days.unwrap_or(raw.trash_ttl_days);
+            let vault_ignore = if v.ignore.is_empty() {
+                ignore.clone()
+            } else {
+                let mut combined = Vec::with_capacity(raw.ignore.len() + v.ignore.len());
+                combined.extend(raw.ignore.iter().cloned());
+                combined.extend(v.ignore);
+                IgnoreRules::new(&combined)?
+            };
+
             let meta = fs::metadata(&v.path).map_err(|e| {
                 format!(
                     "vault {:?} path {} is not accessible: {e}",
@@ -198,7 +235,7 @@ impl Config {
 
             // Reject identical or nested canonical vault roots to guarantee strict vault isolation.
             for (other_id, other_root, _) in &vault_order {
-                if root.starts_with(other_root) || other_root.starts_with(&root) {
+                if paths_overlap(&root, other_root) {
                     return Err(format!(
                         "vault {:?} ({}) overlaps vault {:?} ({})",
                         v.id,
@@ -225,6 +262,9 @@ impl Config {
                     id: v.id,
                     root,
                     trash_dir,
+                    ignore: vault_ignore,
+                    max_file_size_bytes,
+                    trash_ttl_days,
                 },
             );
         }
@@ -234,7 +274,7 @@ impl Config {
             let (id, root, trash) = &vault_order[i];
             let allowed_in_vault = root.join(".sync-trash");
 
-            if root.starts_with(trash) {
+            if path_starts_with(root, trash) {
                 return Err(format!(
                     "vault {:?} trash_dir {} must not equal or contain vault root {}",
                     id,
@@ -242,7 +282,7 @@ impl Config {
                     root.display()
                 ));
             }
-            if trash.starts_with(root) && !trash.starts_with(&allowed_in_vault) {
+            if path_starts_with(trash, root) && !path_starts_with(trash, &allowed_in_vault) {
                 return Err(format!(
                     "vault {:?} trash_dir {} inside vault root must be within {}",
                     id,
@@ -255,7 +295,7 @@ impl Config {
                 if i == j {
                     continue;
                 }
-                if trash.starts_with(other_root) || other_root.starts_with(trash) {
+                if paths_overlap(trash, other_root) {
                     return Err(format!(
                         "vault {:?} trash_dir {} overlaps vault {:?} ({})",
                         id,
@@ -264,7 +304,7 @@ impl Config {
                         other_root.display()
                     ));
                 }
-                if trash.starts_with(other_trash) || other_trash.starts_with(trash) {
+                if paths_overlap(trash, other_trash) {
                     return Err(format!(
                         "vault {:?} trash_dir {} overlaps vault {:?} trash_dir {}",
                         id,
@@ -279,7 +319,7 @@ impl Config {
         // Prevent exposing or corrupting the shared SQLite DB (and its -wal/-shm files) inside any vault or trash_dir.
         let verified_db_path = resolve_verified_db_path(&raw.db_path)?;
         for (id, root, trash) in &vault_order {
-            if verified_db_path.starts_with(root) || root.starts_with(&verified_db_path) {
+            if paths_overlap(&verified_db_path, root) {
                 return Err(format!(
                     "db_path {} resolves to {} which overlaps vault {:?} ({})",
                     raw.db_path.display(),
@@ -288,7 +328,7 @@ impl Config {
                     root.display()
                 ));
             }
-            if verified_db_path.starts_with(trash) || trash.starts_with(&verified_db_path) {
+            if paths_overlap(&verified_db_path, trash) {
                 return Err(format!(
                     "db_path {} resolves to {} which overlaps vault {:?} trash_dir ({})",
                     raw.db_path.display(),
@@ -299,14 +339,13 @@ impl Config {
             }
         }
 
-        let ignore = IgnoreRules::new(&raw.ignore)?;
-
         Ok(Config {
             listen_addr,
             db_path: verified_db_path,
             max_file_size_bytes: raw.max_file_size_bytes,
             trash_ttl_days: raw.trash_ttl_days,
             max_concurrent_io: raw.max_concurrent_io,
+            max_blocking_threads: raw.max_blocking_threads,
             rescan_interval_secs: raw.rescan_interval_secs,
             watcher_debounce_ms: raw.watcher_debounce_ms,
             mass_delete_threshold_percent: raw.mass_delete_threshold_percent,
@@ -317,10 +356,59 @@ impl Config {
     }
 }
 
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn is_root_only(path: &Path) -> bool {
+    let mut has_normal = false;
+    for comp in path.components() {
+        if matches!(comp, Component::Normal(_)) {
+            has_normal = true;
+            break;
+        }
+    }
+    !has_normal
+}
+
+/// Normalizes a path for prefix/overlap comparisons across canonical (`\\?\`) and normal Windows paths.
+fn normalize_for_compare(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        PathBuf::from(stripped.to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+fn path_starts_with(child: &Path, parent: &Path) -> bool {
+    normalize_for_compare(child).starts_with(normalize_for_compare(parent))
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let a = normalize_for_compare(a);
+    let b = normalize_for_compare(b);
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
 fn reject_symlink_path(vault_id: &str, path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 return Err(format!(
                     "vault {:?} trash_dir {} must not be a symlink",
                     vault_id,
@@ -345,7 +433,7 @@ fn reject_symlink_path(vault_id: &str, path: &Path) -> Result<(), String> {
     }
 }
 
-/// Validates a custom `trash_dir`: forbids `.`/`..` and symlinks on every existing path component.
+/// Validates a custom `trash_dir`: forbids `.`/`..` and symlinks/reparse points on every existing component.
 fn resolve_trash_dir_no_symlinks(vault_id: &str, raw: &Path) -> Result<PathBuf, String> {
     let abs = if raw.is_absolute() {
         raw.to_path_buf()
@@ -360,13 +448,14 @@ fn resolve_trash_dir_no_symlinks(vault_id: &str, raw: &Path) -> Result<PathBuf, 
 
     for comp in abs.components() {
         match comp {
+            Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
             Component::RootDir => cur.push(Component::RootDir.as_os_str()),
             Component::Normal(seg) => {
                 cur.push(seg);
                 if !hit_missing {
                     match fs::symlink_metadata(&cur) {
                         Ok(meta) => {
-                            if meta.file_type().is_symlink() {
+                            if is_symlink_or_reparse(&meta) {
                                 return Err(format!(
                                     "vault {:?} trash_dir {} contains symlink component {}",
                                     vault_id,
@@ -396,7 +485,7 @@ fn resolve_trash_dir_no_symlinks(vault_id: &str, raw: &Path) -> Result<PathBuf, 
                     }
                 }
             }
-            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+            Component::CurDir | Component::ParentDir => {
                 return Err(format!(
                     "vault {:?} trash_dir {} must not contain '.' or '..' segments",
                     vault_id,
@@ -406,8 +495,11 @@ fn resolve_trash_dir_no_symlinks(vault_id: &str, raw: &Path) -> Result<PathBuf, 
         }
     }
 
-    if cur == Path::new("/") {
-        return Err(format!("vault {:?} trash_dir must not be '/'", vault_id));
+    if is_root_only(&cur) {
+        return Err(format!(
+            "vault {:?} trash_dir must not be filesystem root",
+            vault_id
+        ));
     }
 
     Ok(cur)
@@ -432,8 +524,9 @@ fn resolve_verified_db_path(raw: &Path) -> Result<PathBuf, String> {
         ));
     }
 
-    let mut cur = if raw.is_absolute() {
-        PathBuf::from("/")
+    let has_prefix = matches!(components.first(), Some(Component::Prefix(_)));
+    let mut cur = if raw.is_absolute() || has_prefix {
+        PathBuf::new()
     } else {
         let cwd =
             std::env::current_dir().map_err(|e| format!("failed to read current_dir: {e}"))?;
@@ -447,8 +540,19 @@ fn resolve_verified_db_path(raw: &Path) -> Result<PathBuf, String> {
     for (idx, comp) in components.into_iter().enumerate() {
         let is_last = idx == last_idx;
         match comp {
+            Component::Prefix(prefix) => {
+                cur = PathBuf::from(prefix.as_os_str());
+                in_missing_suffix = false;
+            }
             Component::RootDir => {
-                cur = PathBuf::from("/");
+                // Keep any Windows drive/UNC prefix while resetting to root directory.
+                if let Some(Component::Prefix(prefix)) = cur.components().next() {
+                    let mut root = PathBuf::from(prefix.as_os_str());
+                    root.push(Component::RootDir.as_os_str());
+                    cur = root;
+                } else {
+                    cur = PathBuf::from(Component::RootDir.as_os_str());
+                }
                 in_missing_suffix = false;
             }
             Component::CurDir => {}
@@ -478,7 +582,7 @@ fn resolve_verified_db_path(raw: &Path) -> Result<PathBuf, String> {
                     if !in_missing_suffix {
                         match fs::symlink_metadata(&cur) {
                             Ok(meta) => {
-                                if meta.file_type().is_symlink() {
+                                if is_symlink_or_reparse(&meta) {
                                     return Err(format!(
                                         "db_path {} must not be a symlink",
                                         raw.display()
@@ -538,16 +642,10 @@ fn resolve_verified_db_path(raw: &Path) -> Result<PathBuf, String> {
                     }
                 }
             }
-            Component::Prefix(_) => {
-                return Err(format!(
-                    "unsupported path prefix in db_path: {}",
-                    raw.display()
-                ));
-            }
         }
     }
 
-    if cur == Path::new("/") {
+    if is_root_only(&cur) {
         return Err(format!("invalid db_path: {}", raw.display()));
     }
 

@@ -756,6 +756,7 @@ async fn vault_isolation_auth_rate_limit_and_concurrent_puts() {
     assert_eq!(body["code"], "rate_limited");
 }
 
+#[cfg(unix)]
 #[test]
 fn trash_ttl_cleanup_preserves_unrelated_files_and_rejects_symlink_trash() {
     let dir = TempDir::new("trash");
@@ -805,6 +806,7 @@ fn trash_ttl_cleanup_preserves_unrelated_files_and_rejects_symlink_trash() {
     assert_eq!(fs::read(outside_snap.join("safe.md")).unwrap(), b"safe");
 }
 
+#[cfg(unix)]
 #[test]
 fn config_rejects_nested_vaults_and_unsafe_trash_dirs() {
     let dir = TempDir::new("cfg-iso");
@@ -967,6 +969,7 @@ async fn external_create_modify_delete_reconciled_on_access() {
     assert_eq!(del["deleted"], true);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn rejects_parent_and_nested_directory_symlinks() {
     let env = TestEnv::new(1024 * 1024, 20);
@@ -1261,6 +1264,7 @@ async fn cancelled_put_keeps_path_lock_until_blocking_work_finishes() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn config_rejects_db_path_inside_vault_or_trash() {
     let dir = TempDir::new("cfg-db");
@@ -1522,68 +1526,43 @@ async fn external_edit_during_sqlite_wait_rejected_by_put_and_delete() {
 }
 
 #[tokio::test]
-async fn get_body_matches_etag_despite_inplace_modification_after_response_starts() {
+async fn get_streams_direct_survives_atomic_replace_and_aborts_on_inplace_truncation() {
     let env = TestEnv::new(2 * 1024 * 1024, 20);
-    let small_data = b"small note content verified against in-place truncation".to_vec();
-    let small_sha = hex_encode(&sha256_bytes(&small_data));
-    // Larger than INLINE_SNAPSHOT_MAX_BYTES (256 KiB) to exercise the private unlinked snapshot path.
     let large_data: Vec<u8> = (0..(320 * 1024)).map(|i| (i % 251) as u8).collect();
     let large_sha = hex_encode(&sha256_bytes(&large_data));
+    let trunc_data: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+    let trunc_sha = hex_encode(&sha256_bytes(&trunc_data));
 
     assert_eq!(
-        env.put(&env.token_a, "small.md", "none", &small_data)
+        env.put(&env.token_a, "atomic.bin", "none", &large_data)
             .await
             .0,
         StatusCode::OK
     );
     assert_eq!(
-        env.put(&env.token_a, "large.bin", "none", &large_data)
+        env.put(&env.token_a, "trunc.bin", "none", &trunc_data)
             .await
             .0,
         StatusCode::OK
     );
 
-    // Issue GETs and obtain Response headers + streaming Body BEFORE mutating files in place on disk.
-    let resp_small = env
+    // 1. Atomic replacement on disk after GET starts still delivers the exact original bytes.
+    let resp_atomic = env
         .app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri("/api/v1/file?path=small.md")
+                .uri("/api/v1/file?path=atomic.bin")
                 .header(header::AUTHORIZATION, format!("Bearer {}", env.token_a))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    let resp_large = env
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/file?path=large.bin")
-                .header(header::AUTHORIZATION, format!("Bearer {}", env.token_a))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(resp_small.status(), StatusCode::OK);
-    assert_eq!(resp_large.status(), StatusCode::OK);
+    assert_eq!(resp_atomic.status(), StatusCode::OK);
     assert_eq!(
-        resp_small
-            .headers()
-            .get(header::ETAG)
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        format!("\"{small_sha}\"")
-    );
-    assert_eq!(
-        resp_large
+        resp_atomic
             .headers()
             .get(header::ETAG)
             .unwrap()
@@ -1591,40 +1570,71 @@ async fn get_body_matches_etag_despite_inplace_modification_after_response_start
             .unwrap(),
         format!("\"{large_sha}\"")
     );
+    assert_eq!(
+        resp_atomic
+            .headers()
+            .get(header::ACCEPT_RANGES)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "bytes"
+    );
 
-    // Overwrite and truncate BOTH files in place on disk while the response bodies have not been read yet.
-    for path in [env.vault_a.join("small.md"), env.vault_a.join("large.bin")] {
+    let replacement = env.vault_a.join("atomic.new");
+    fs::write(&replacement, b"replaced-atomically").unwrap();
+    fs::rename(&replacement, env.vault_a.join("atomic.bin")).unwrap();
+
+    let body_atomic = resp_atomic
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    assert_eq!(body_atomic, large_data);
+    assert_eq!(hex_encode(&sha256_bytes(&body_atomic)), large_sha);
+
+    // 2. In-place truncation on disk after GET starts must abort the body stream with an error.
+    let resp_trunc = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/file?path=trunc.bin")
+                .header(header::AUTHORIZATION, format!("Bearer {}", env.token_a))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_trunc.status(), StatusCode::OK);
+    assert_eq!(
+        resp_trunc
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("\"{trunc_sha}\"")
+    );
+
+    {
         let mut f = fs::OpenOptions::new()
             .write(true)
             .truncate(true)
-            .open(path)
+            .open(env.vault_a.join("trunc.bin"))
             .unwrap();
-        f.write_all(b"INPLACE-MUTATED").unwrap();
+        f.write_all(b"TRUNCATED").unwrap();
         f.sync_data().unwrap();
     }
 
-    // Draining both bodies must still yield the exact bytes matching the ETag headers.
-    let body_small = resp_small
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes()
-        .to_vec();
-    let body_large = resp_large
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes()
-        .to_vec();
+    let trunc_res = resp_trunc.into_body().collect().await;
+    assert!(
+        trunc_res.is_err(),
+        "in-place truncation during direct GET stream must fail the stream"
+    );
 
-    assert_eq!(body_small, small_data);
-    assert_eq!(hex_encode(&sha256_bytes(&body_small)), small_sha);
-    assert_eq!(body_large, large_data);
-    assert_eq!(hex_encode(&sha256_bytes(&body_large)), large_sha);
-
-    // Unlinked snapshot file must leave zero `.tmp` files in the vault directory.
     let leftover_tmp: Vec<_> = collect_files(&env.vault_a)
         .into_iter()
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tmp"))
@@ -1632,6 +1642,7 @@ async fn get_body_matches_etag_despite_inplace_modification_after_response_start
     assert!(leftover_tmp.is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fifo_special_file_does_not_block_api_or_sqlite() {
     let env = TestEnv::new(1024 * 1024, 20);
@@ -1706,6 +1717,7 @@ async fn delete_restores_file_when_trash_archiving_fails() {
     assert!(leftover_tmp.is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn rejected_put_and_delete_on_active_writer_do_not_publish_or_increment_seq() {
     let env = TestEnv::new(1024 * 1024, 20);
@@ -1813,6 +1825,7 @@ fn config_example_toml_is_valid() {
     let cfg = Config::parse(&adapted).expect("config.example.toml must parse cleanly");
     assert_eq!(cfg.max_file_size_bytes, 94_371_840);
     assert_eq!(cfg.trash_ttl_days, 30);
+    assert_eq!(cfg.max_blocking_threads, 4);
     assert_eq!(cfg.rescan_interval_secs, 60);
     assert_eq!(cfg.watcher_debounce_ms, 400);
     assert_eq!(cfg.mass_delete_threshold_percent, 30);
@@ -1826,8 +1839,9 @@ fn config_example_toml_is_valid() {
     assert!(Config::parse(&obsolete_config).is_err());
 }
 
+#[cfg(unix)]
 #[test]
-fn cli_serve_healthz_device_reload_and_sigterm_wal_checkpoint() {
+fn cli_serve_healthz_sqlite_token_hot_reload_and_sigterm_wal_checkpoint() {
     let dir = TempDir::new("serve");
     let vault = dir.path().join("vault");
     let db_path = dir.path().join("plainsync.db");
@@ -1843,12 +1857,38 @@ fn cli_serve_healthz_device_reload_and_sigterm_wal_checkpoint() {
         "listen_addr = {addr:?}\ndb_path = {db_path:?}\n[[vaults]]\nid = \"main\"\npath = {vault:?}\n"
     );
     fs::write(&cfg_path, &base).unwrap();
-    let db = Database::open(&db_path).unwrap();
-    db.ensure_vault("main").unwrap();
-    db.add_device_token("main", "old-device", &sha256_bytes(b"old-token"))
-        .unwrap();
 
     let bin = env!("CARGO_BIN_EXE_plainsync");
+
+    // 1. CLI `token new` works while server is STOPPED on a fresh, uninitialized DB.
+    let init_tok_out = Command::new(bin)
+        .args([
+            "token",
+            "new",
+            "--vault",
+            "main",
+            "--device",
+            "old-device",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_tok_out.status.success(),
+        "token new while stopped failed: {}",
+        String::from_utf8_lossy(&init_tok_out.stderr)
+    );
+    let old_uri = String::from_utf8(init_tok_out.stdout).unwrap();
+    let old_payload: ImportPayload = serde_json::from_slice(
+        &URL_SAFE_NO_PAD
+            .decode(old_uri.trim().strip_prefix("plainsync://import#").unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let old_token = old_payload.token;
+
+    // 2. Start `plainsync serve`.
     let log_path = dir.path().join("server.log");
     let mut child = Command::new(bin)
         .arg("serve")
@@ -1894,47 +1934,67 @@ fn cli_serve_healthz_device_reload_and_sigterm_wal_checkpoint() {
         stream.read_to_string(&mut response).unwrap();
         response.split_whitespace().nth(1).unwrap().to_string()
     };
-    let mut reload = || {
-        let reloaded = "reloaded device tokens";
-        let previous = fs::read_to_string(&log_path)
-            .unwrap()
-            .matches(reloaded)
-            .count();
-        assert!(
-            Command::new("kill")
-                .args(["-HUP", &child.id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let log = fs::read_to_string(&log_path).unwrap();
-            if log.matches(reloaded).count() > previous {
-                break;
-            }
-            if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("server did not handle SIGHUP: {log}");
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    };
 
-    assert_eq!(auth_status("old-token"), "200");
-    assert_eq!(auth_status("new-token"), "401");
-    db.add_device_token("main", "new-device", &sha256_bytes(b"new-token"))
+    assert_eq!(auth_status(&old_token), "200");
+    assert_eq!(auth_status("nonexistent-token"), "401");
+
+    // 3. Run real CLI `token new` while server is RUNNING (no PID 1, no SIGHUP):
+    //    the VERY NEXT HTTP request must immediately accept the new token.
+    let new_tok_out = Command::new(bin)
+        .args([
+            "token",
+            "new",
+            "--vault",
+            "main",
+            "--device",
+            "new-device",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
         .unwrap();
-    reload();
-    assert_eq!(auth_status("new-token"), "200");
-    assert_eq!(auth_status("old-token"), "200");
-    assert!(db.remove_device_token("main", "old-device", None).unwrap());
-    drop(db);
-    reload();
-    assert_eq!(auth_status("new-token"), "200");
-    assert_eq!(auth_status("old-token"), "401");
+    assert!(
+        new_tok_out.status.success(),
+        "token new while running failed: {}",
+        String::from_utf8_lossy(&new_tok_out.stderr)
+    );
+    let new_uri = String::from_utf8(new_tok_out.stdout).unwrap();
+    let new_payload: ImportPayload = serde_json::from_slice(
+        &URL_SAFE_NO_PAD
+            .decode(new_uri.trim().strip_prefix("plainsync://import#").unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let new_token = new_payload.token;
 
+    assert_eq!(auth_status(&new_token), "200");
+    assert_eq!(auth_status(&old_token), "200");
+
+    // 4. Run real CLI `token revoke` while server is RUNNING:
+    //    the VERY NEXT HTTP request must immediately reject the revoked token.
+    let revoke_out = Command::new(bin)
+        .args([
+            "token",
+            "revoke",
+            "--vault",
+            "main",
+            "--device",
+            "old-device",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        revoke_out.status.success(),
+        "token revoke while running failed: {}",
+        String::from_utf8_lossy(&revoke_out.stderr)
+    );
+
+    assert_eq!(auth_status(&old_token), "401");
+    assert_eq!(auth_status(&new_token), "200");
+
+    // 5. Graceful SIGTERM shutdown + WAL checkpoint(TRUNCATE).
     let kill_status = Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
         .status()

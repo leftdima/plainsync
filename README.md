@@ -46,21 +46,21 @@ Lightweight self-hosted sync server for Obsidian vaults stored directly as plain
 - **Encryption in transit:** PlainSync serves plain HTTP on localhost/LAN; expose it over **HTTPS** using a reverse proxy (Caddy, Nginx, Traefik) or Cloudflare Tunnel.
 - **Plain files on disk (no E2EE):** vaults are intentionally stored unencrypted on disk without end-to-end encryption so local tools and agents can read and edit `.md` files directly. Run PlainSync only on a server, Raspberry Pi, or NAS that you control and trust.
 - **Device authentication:** PlainSync stores only SHA-256 hashes of device tokens in SQLite. Tokens are verified in constant time with rate limiting on `401` responses, and each token is scoped to one `vault_id`.
-- **Trash & safety fuses:** overwritten and deleted files are saved to `.sync-trash/` (cleaned up by `trash_ttl_days`). Empty-root and mass-delete fuses block accidental bulk tombstones; confirm intentional bulk deletions with:
+- **Trash & safety fuses:** overwritten and deleted files are saved to `.sync-trash/` when `trash_ttl_days > 0` (setting `trash_ttl_days = 0` globally or per vault disables `.sync-trash/` copies while keeping atomic rollback). Empty-root and mass-delete fuses block accidental bulk tombstones; confirm intentional bulk deletions with:
   ```bash
   docker compose exec plainsync /usr/local/bin/plainsync rescan --vault main --allow-mass-delete
   ```
 
-## Add or revoke device tokens on a running server
+## Add or revoke device tokens
 
-`token new` saves the device in SQLite and updates the running server's device list. It prints the import URI after verifying the token over the container's local HTTP interface. Run the command inside the standard Docker container, where PlainSync is PID 1. Use `--config` if the running server was started with a custom config path. Include `plainsync.db` in backups to retain registered devices.
+`token new` and `token revoke` update the SQLite database directly and work on any OS (Docker, Linux, macOS, Windows), whether `plainsync serve` is running or stopped. A running server detects token changes in SQLite automatically on the next authenticated request—no signals or restarts needed. Include `plainsync.db` in backups to retain registered devices.
 
 To revoke a device token, run:
 ```bash
 docker compose exec -T plainsync /usr/local/bin/plainsync token revoke --vault main --device my-laptop
 ```
 
-To replace a token, revoke it first, then run `token new` again. Updating the device list leaves active transfers running. Server settings in TOML take effect on restart.
+To replace a token, revoke it first, then run `token new` again. Updating device tokens leaves active transfers running. Server settings in TOML take effect on restart.
 
 ## Storage warning: do NOT put SQLite on NFS/SMB
 
@@ -76,10 +76,13 @@ Add a **WAF Custom Rule** in Cloudflare:
 
 ## Runtime tuning
 
+If `--config` and `PLAINSYNC_CONFIG` are omitted, PlainSync checks `./config.toml` and then `<exe_dir>/config.toml`.
+
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
-| `PLAINSYNC_CONFIG` | `/config/config.toml` | Path to TOML config file (overridden by `--config`). |
+| `PLAINSYNC_CONFIG` | auto-discovered | Path to TOML config file (overridden by `--config`). |
 | `TOKIO_WORKER_THREADS` | `2` | Tokio async worker threads (must be `>= 1`). |
+| `PLAINSYNC_MAX_BLOCKING_THREADS` | `4` (or `max_blocking_threads` in TOML) | Tokio blocking thread pool limit (`>= 1`; e.g. `4` on Pi, `16`–`32` on desktop/NVMe). |
 | `MALLOC_ARENA_MAX` | `2` | Limits glibc malloc arenas to keep RSS low. |
 | `RUST_LOG` | `plainsync=info` | Tracing log filter. |
 
@@ -95,7 +98,7 @@ PlainSync checks `protocol_version` on `/api/v1/info`. Releases sharing the same
 
 | Server (`plainsync`) | Plugin (`plainsync-obsidian`) | Protocol | Notes |
 | --- | --- | --- | --- |
-| `0.1.x` | `0.1.x` – `0.2.x` | `v1` (`/api/v1/`) | Compatible in both directions. Plugin `0.2.1+` and latest server recommended for built-in Android `.nomedia` ignore, mobile status/progress UI, and faster incremental sync. |
+| `0.1.x` – `0.3.x` | `0.1.x` – `0.3.x` | `v1` (`/api/v1/`) | Compatible in both directions—update server and plugin independently. Plugin `0.3.2+` (Keychain token storage, typing-idle debounce, mobile toast/progress UI, built-in ignores) and server `0.3.x` (streaming `GET` + HTTP `Range`, per-vault overrides, SQLite token hot-reload) recommended. |
 
 ## License
 

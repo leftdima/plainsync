@@ -1,68 +1,28 @@
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::paths::{IgnoreRules, MAX_PATH_BYTES, ValidatedPath};
+use super::{
+    DiskNodeSig, FileStatSig, FsError, OpenedFile, SNAPSHOT_PREFIX, WalkResult, WalkedFile,
+    hash_reader, now_unix_secs, parse_snapshot_timestamp,
+};
+use crate::paths::{IgnoreRules, MAX_PATH_BYTES};
 use crate::token::{hex_encode, random_bytes};
 
-const SNAPSHOT_PREFIX: &str = "ps-";
-const SNAPSHOT_HEX_LEN: usize = 16;
-const READ_RETRY_ATTEMPTS: usize = 3;
-
-/// Files up to this size are snapshotted directly into memory on GET; larger files spill
-/// into a private immediately-unlinked file so concurrent in-place edits cannot mismatch ETag.
-pub const INLINE_SNAPSHOT_MAX_BYTES: usize = 256 * 1024;
-
-type LockMap = HashMap<(String, String), Weak<AsyncMutex<()>>>;
-
-/// Serializes concurrent operations on the same `(vault_id, path_lower)` as well as
-/// ancestor/descendant prefix pairs (`notes` vs `notes/a.md`) in strict top-down order.
-#[derive(Default)]
-pub struct PathLocks {
-    inner: Mutex<LockMap>,
-}
-
-pub struct PathLockGuard {
-    _guards: Vec<OwnedMutexGuard<()>>,
-}
-
-impl PathLocks {
-    pub async fn lock(&self, vault_id: &str, vp: &ValidatedPath) -> PathLockGuard {
-        let mutexes: Vec<Arc<AsyncMutex<()>>> = {
-            let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if map.len() > 4096 {
-                map.retain(|_, v| v.strong_count() > 0);
-            }
-            vp.lock_keys()
-                .into_iter()
-                .map(|k| {
-                    let key = (vault_id.to_string(), k);
-                    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
-                        existing
-                    } else {
-                        let m = Arc::new(AsyncMutex::new(()));
-                        map.insert(key, Arc::downgrade(&m));
-                        m
-                    }
-                })
-                .collect()
-        };
-
-        let mut guards = Vec::with_capacity(mutexes.len());
-        for m in mutexes {
-            guards.push(m.lock_owned().await);
+pub(crate) fn io_error_to_fs_error(err: io::Error) -> FsError {
+    match err.raw_os_error() {
+        Some(libc::ELOOP) => FsError::Symlink("symlink is not allowed".into()),
+        Some(libc::ENOTDIR) | Some(libc::EISDIR) => {
+            FsError::Conflict(format!("path conflicts with file or directory: {err}"))
         }
-        PathLockGuard { _guards: guards }
+        Some(libc::ENOENT) => FsError::NotFound,
+        _ if err.kind() == io::ErrorKind::NotFound => FsError::NotFound,
+        _ => FsError::Io(err),
     }
 }
 
@@ -82,6 +42,10 @@ impl TempFileGuard {
     pub fn disarm(&mut self) {
         self.tmp_name = None;
     }
+
+    fn take_name(&mut self) -> String {
+        self.tmp_name.take().expect("temp file already disarmed")
+    }
 }
 
 impl Drop for TempFileGuard {
@@ -94,71 +58,16 @@ impl Drop for TempFileGuard {
     }
 }
 
-#[derive(Debug)]
-pub enum FsError {
-    Symlink(String),
-    Conflict(String),
-    ConcurrentExternalChange,
-    NotFound,
-    Io(io::Error),
-}
-
-impl From<io::Error> for FsError {
-    fn from(err: io::Error) -> Self {
-        match err.raw_os_error() {
-            Some(libc::ELOOP) => FsError::Symlink("symlink is not allowed".into()),
-            Some(libc::ENOTDIR) | Some(libc::EISDIR) => {
-                FsError::Conflict(format!("path conflicts with file or directory: {err}"))
-            }
-            Some(libc::ENOENT) => FsError::NotFound,
-            _ if err.kind() == io::ErrorKind::NotFound => FsError::NotFound,
-            _ => FsError::Io(err),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileStatSig {
-    pub dev: u64,
-    pub ino: u64,
-    pub size: u64,
-    pub mtime_ns: i64,
-    pub ctime_ns: i64,
-}
-
-/// Verified disk state for mutation and conflict-reconciliation checks.
 #[derive(Debug, Clone)]
-pub enum DiskInspect {
-    Present {
-        sig: FileStatSig,
-        sha256: String,
-    },
-    Missing,
-    /// Target is a directory on disk, or an ancestor is a regular file on disk.
-    ReplacedByOtherType(String),
-}
-
-/// Immutable response payload isolated from concurrent in-place edits to the vault file.
-pub enum SnapshotPayload {
-    InMemory(Vec<u8>),
-    UnlinkedFile(fs::File),
-}
-
-pub enum DiskReadSnapshot {
-    Present {
-        payload: SnapshotPayload,
-        size: u64,
-        mtime_ns: i64,
-        sha256: String,
-    },
-    Missing,
-    ReplacedByOtherType(String),
-}
-
-#[derive(Debug, Clone)]
-pub struct TrashBackup {
+struct TrashBackup {
     snapshot_name: String,
     rel_path: String,
+}
+
+#[derive(Debug, Clone)]
+enum DisplacedBackup {
+    Trash(TrashBackup),
+    StagedTemp { tmp_name: String, rel_path: String },
 }
 
 /// Reverts a filesystem PUT swap if the subsequent SQLite write or commit fails,
@@ -169,14 +78,25 @@ pub struct PutUndo {
     rel_path: String,
     created_sig: FileStatSig,
     created_sha256: String,
-    backup: Option<TrashBackup>,
+    backup: Option<DisplacedBackup>,
+    use_trash: bool,
 }
 
 impl PutUndo {
+    /// Finalizes a committed PUT: removes any temporary displaced file when trash is disabled.
+    pub fn commit(self) {
+        if let Some(DisplacedBackup::StagedTemp { tmp_name, .. }) = self.backup
+            && let Ok(vault_fd) = open_dir_no_follow(&self.vault_root)
+            && let Ok(c_name) = to_cstr(&tmp_name)
+        {
+            let _ = unlinkat_raw(vault_fd.as_raw_fd(), &c_name, 0);
+        }
+    }
+
     pub fn rollback(self) -> Result<(), FsError> {
         let vault_fd = open_dir_no_follow(&self.vault_root)?;
         match self.backup {
-            Some(backup) => rollback_put_overwrite(
+            Some(DisplacedBackup::Trash(backup)) => rollback_put_overwrite(
                 &vault_fd,
                 &self.vault_root,
                 &self.trash_dir,
@@ -185,6 +105,15 @@ impl PutUndo {
                 &self.created_sha256,
                 &backup,
             ),
+            Some(DisplacedBackup::StagedTemp { tmp_name, rel_path }) => {
+                rollback_put_overwrite_staged(
+                    &vault_fd,
+                    &rel_path,
+                    &self.created_sig,
+                    &self.created_sha256,
+                    &tmp_name,
+                )
+            }
             None => rollback_put_create(
                 &vault_fd,
                 &self.vault_root,
@@ -192,26 +121,43 @@ impl PutUndo {
                 &self.rel_path,
                 &self.created_sig,
                 &self.created_sha256,
+                self.use_trash,
             ),
         }
     }
 }
 
-/// Reverts a filesystem DELETE move to trash if the subsequent SQLite write or commit fails,
+/// Reverts a filesystem DELETE move if the subsequent SQLite write or commit fails,
 /// never overwriting a newly created external file at the original path.
 pub struct DeleteUndo {
     vault_root: PathBuf,
     trash_dir: PathBuf,
-    backup: Option<TrashBackup>,
+    backup: Option<DisplacedBackup>,
 }
 
 impl DeleteUndo {
-    pub fn rollback(self) -> Result<(), FsError> {
-        if let Some(backup) = self.backup {
-            let vault_fd = open_dir_no_follow(&self.vault_root)?;
-            restore_from_trash_noreplace(&vault_fd, &self.vault_root, &self.trash_dir, &backup)?;
+    /// Finalizes a committed DELETE: removes the staged temp file when trash is disabled.
+    pub fn commit(self) {
+        if let Some(DisplacedBackup::StagedTemp { tmp_name, .. }) = self.backup
+            && let Ok(vault_fd) = open_dir_no_follow(&self.vault_root)
+            && let Ok(c_name) = to_cstr(&tmp_name)
+        {
+            let _ = unlinkat_raw(vault_fd.as_raw_fd(), &c_name, 0);
         }
-        Ok(())
+    }
+
+    pub fn rollback(self) -> Result<(), FsError> {
+        match self.backup {
+            Some(DisplacedBackup::Trash(backup)) => {
+                let vault_fd = open_dir_no_follow(&self.vault_root)?;
+                restore_from_trash_noreplace(&vault_fd, &self.vault_root, &self.trash_dir, &backup)
+            }
+            Some(DisplacedBackup::StagedTemp { tmp_name, rel_path }) => {
+                let vault_fd = open_dir_no_follow(&self.vault_root)?;
+                restore_staged_noreplace(&vault_fd, &tmp_name, &rel_path)
+            }
+            None => Ok(()),
+        }
     }
 }
 
@@ -245,42 +191,53 @@ pub fn create_temp_file(vault_root: &Path) -> Result<(tokio::fs::File, TempFileG
     Ok((tokio::fs::File::from_std(std_file), guard))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DiskEntryMeta {
-    pub size: u64,
-    pub mtime_ns: i64,
+pub fn file_stat_sig(file: &fs::File) -> Result<FileStatSig, FsError> {
+    Ok(stat_sig(&fstat_raw(file.as_raw_fd())?))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiskNodeKind {
-    File(DiskEntryMeta),
-    Dir,
-    /// Symlink, FIFO, socket, or device node (never indexed or followed).
-    Other,
+/// Opens `rel_path` via symlink-safe non-blocking dirfd traversal and returns the handle + stat sig.
+pub fn open_file_for_read(vault_root: &Path, rel_path: &str) -> Result<OpenedFile, FsError> {
+    let vault_fd = open_dir_no_follow(vault_root)?;
+    let (parent_fd, leaf) = match open_parent_dir_no_follow(vault_fd.as_raw_fd(), rel_path, false) {
+        Ok(pair) => pair,
+        Err(FsError::NotFound) => return Ok(OpenedFile::Missing),
+        Err(FsError::Conflict(msg)) => return Ok(OpenedFile::ReplacedByOtherType(msg)),
+        Err(e) => return Err(e),
+    };
+
+    // O_NONBLOCK prevents blocking indefinitely if an external process placed a FIFO at `rel_path`.
+    let fd = match openat_raw(
+        parent_fd.as_raw_fd(),
+        &leaf,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        0,
+    ) {
+        Ok(fd) => fd,
+        Err(FsError::NotFound) => return Ok(OpenedFile::Missing),
+        Err(FsError::Conflict(msg)) => return Ok(OpenedFile::ReplacedByOtherType(msg)),
+        Err(e) => return Err(e),
+    };
+
+    let st = fstat_raw(fd.as_raw_fd())?;
+    let file_type = st.st_mode & libc::S_IFMT;
+    if file_type == libc::S_IFDIR {
+        return Ok(OpenedFile::ReplacedByOtherType(format!(
+            "target path is a directory on disk: {rel_path}"
+        )));
+    }
+    if file_type != libc::S_IFREG {
+        return Err(FsError::Conflict(format!(
+            "target is not a regular file: {rel_path}"
+        )));
+    }
+
+    let sig = stat_sig(&st);
+    Ok(OpenedFile::Present {
+        file: fs::File::from(fd),
+        sig,
+    })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DiskNodeSig {
-    File(FileStatSig),
-    Dir,
-    Other,
-}
-
-#[derive(Debug, Clone)]
-pub struct WalkedFile {
-    pub rel_path: String,
-    pub size: u64,
-    pub mtime_ns: i64,
-}
-
-#[derive(Debug, Default)]
-pub struct WalkResult {
-    pub files: Vec<WalkedFile>,
-    pub skipped_invalid: usize,
-}
-
-/// Checks `vault_root` is an accessible directory (without following symlinks) and returns the
-/// full `FileStatSig` node kind at `rel_path`, or `Ok(None)` if it does not exist.
 pub fn stat_rel_path_sig_no_follow(
     vault_root: &Path,
     rel_path: &str,
@@ -306,26 +263,6 @@ pub fn stat_rel_path_sig_no_follow(
     }))
 }
 
-/// Checks `vault_root` is an accessible directory (without following symlinks) and returns the
-/// node kind at `rel_path`, or `Ok(None)` if it does not exist.
-pub fn stat_rel_path_no_follow(
-    vault_root: &Path,
-    rel_path: &str,
-) -> Result<Option<DiskNodeKind>, FsError> {
-    Ok(
-        stat_rel_path_sig_no_follow(vault_root, rel_path)?.map(|node| match node {
-            DiskNodeSig::File(sig) => DiskNodeKind::File(DiskEntryMeta {
-                size: sig.size,
-                mtime_ns: sig.mtime_ns,
-            }),
-            DiskNodeSig::Dir => DiskNodeKind::Dir,
-            DiskNodeSig::Other => DiskNodeKind::Other,
-        }),
-    )
-}
-
-/// Recursively walks `vault_root` (or `vault_root/start_rel`) using dirfd + `O_NOFOLLOW`,
-/// skipping symlinks, non-regular files, empty folders, and ignored directories/files.
 pub fn walk_dir_no_follow(
     vault_root: &Path,
     start_rel: Option<&str>,
@@ -416,163 +353,13 @@ fn walk_recursive(dir_fd: libc::c_int, prefix: &str, ignore: &IgnoreRules, out: 
     }
 }
 
-/// Inspects `rel_path` via symlink-safe non-blocking dirfd traversal and computes verified SHA-256 + stat signature.
-pub fn inspect_file_state(vault_root: &Path, rel_path: &str) -> Result<DiskInspect, FsError> {
-    let vault_fd = open_dir_no_follow(vault_root)?;
-    let (parent_fd, leaf) = match open_parent_dir_no_follow(vault_fd.as_raw_fd(), rel_path, false) {
-        Ok(pair) => pair,
-        Err(FsError::NotFound) => return Ok(DiskInspect::Missing),
-        Err(FsError::Conflict(msg)) => return Ok(DiskInspect::ReplacedByOtherType(msg)),
-        Err(e) => return Err(e),
-    };
-
-    // O_NONBLOCK prevents blocking indefinitely if an external process placed a FIFO at `rel_path`.
-    let fd = match openat_raw(
-        parent_fd.as_raw_fd(),
-        &leaf,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        0,
-    ) {
-        Ok(fd) => fd,
-        Err(FsError::NotFound) => return Ok(DiskInspect::Missing),
-        Err(FsError::Conflict(msg)) => return Ok(DiskInspect::ReplacedByOtherType(msg)),
-        Err(e) => return Err(e),
-    };
-
-    let st = fstat_raw(fd.as_raw_fd())?;
-    let file_type = st.st_mode & libc::S_IFMT;
-    if file_type == libc::S_IFDIR {
-        return Ok(DiskInspect::ReplacedByOtherType(format!(
-            "target path is a directory on disk: {rel_path}"
-        )));
-    }
-    if file_type != libc::S_IFREG {
-        return Err(FsError::Conflict(format!(
-            "target is not a regular file: {rel_path}"
-        )));
-    }
-
-    let mut file = fs::File::from(fd);
-    for _ in 0..READ_RETRY_ATTEMPTS {
-        let sig_before = stat_sig(&fstat_raw(file.as_raw_fd())?);
-        file.seek(SeekFrom::Start(0))?;
-        let (sha256, read_bytes) = hash_reader(&mut file)?;
-        let sig_after = stat_sig(&fstat_raw(file.as_raw_fd())?);
-        if sig_before == sig_after && read_bytes == sig_after.size {
-            return Ok(DiskInspect::Present {
-                sig: sig_after,
-                sha256,
-            });
-        }
-    }
-
-    Err(FsError::ConcurrentExternalChange)
-}
-
-/// Captures an immutable snapshot of `rel_path` (in-memory for `<= 256 KiB`, private unlinked file
-/// for larger files) so `GET` streams exact bytes matching `ETag` even if an editor modifies the file in place.
-pub fn snapshot_file_for_read(
-    vault_root: &Path,
-    rel_path: &str,
-) -> Result<DiskReadSnapshot, FsError> {
-    let vault_fd = open_dir_no_follow(vault_root)?;
-    let (parent_fd, leaf) = match open_parent_dir_no_follow(vault_fd.as_raw_fd(), rel_path, false) {
-        Ok(pair) => pair,
-        Err(FsError::NotFound) => return Ok(DiskReadSnapshot::Missing),
-        Err(FsError::Conflict(msg)) => return Ok(DiskReadSnapshot::ReplacedByOtherType(msg)),
-        Err(e) => return Err(e),
-    };
-
-    let fd = match openat_raw(
-        parent_fd.as_raw_fd(),
-        &leaf,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        0,
-    ) {
-        Ok(fd) => fd,
-        Err(FsError::NotFound) => return Ok(DiskReadSnapshot::Missing),
-        Err(FsError::Conflict(msg)) => return Ok(DiskReadSnapshot::ReplacedByOtherType(msg)),
-        Err(e) => return Err(e),
-    };
-
-    let st = fstat_raw(fd.as_raw_fd())?;
-    let file_type = st.st_mode & libc::S_IFMT;
-    if file_type == libc::S_IFDIR {
-        return Ok(DiskReadSnapshot::ReplacedByOtherType(format!(
-            "target path is a directory on disk: {rel_path}"
-        )));
-    }
-    if file_type != libc::S_IFREG {
-        return Err(FsError::Conflict(format!(
-            "target is not a regular file: {rel_path}"
-        )));
-    }
-
-    let mut src = fs::File::from(fd);
-    for _ in 0..READ_RETRY_ATTEMPTS {
-        let sig_before = stat_sig(&fstat_raw(src.as_raw_fd())?);
-        src.seek(SeekFrom::Start(0))?;
-
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        let mut total_size: u64 = 0;
-        let mut inline_buf = Vec::new();
-        let mut spilled: Option<fs::File> = None;
-
-        loop {
-            let n = src.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            let chunk = &buf[..n];
-            hasher.update(chunk);
-            total_size = total_size.saturating_add(n as u64);
-
-            if let Some(ref mut tmp) = spilled {
-                tmp.write_all(chunk)?;
-            } else if inline_buf.len() + n <= INLINE_SNAPSHOT_MAX_BYTES {
-                inline_buf.extend_from_slice(chunk);
-            } else {
-                let mut tmp = create_unlinked_snapshot_file(vault_fd.as_raw_fd())?;
-                tmp.write_all(&inline_buf)?;
-                inline_buf.clear();
-                inline_buf.shrink_to_fit();
-                tmp.write_all(chunk)?;
-                spilled = Some(tmp);
-            }
-        }
-
-        let sig_after = stat_sig(&fstat_raw(src.as_raw_fd())?);
-        if sig_before == sig_after && total_size == sig_after.size {
-            let sha256 = hex_encode(&hasher.finalize());
-            let payload = match spilled {
-                Some(mut tmp) => {
-                    tmp.seek(SeekFrom::Start(0))?;
-                    SnapshotPayload::UnlinkedFile(tmp)
-                }
-                None => SnapshotPayload::InMemory(inline_buf),
-            };
-            return Ok(DiskReadSnapshot::Present {
-                payload,
-                size: total_size,
-                mtime_ns: sig_after.mtime_ns,
-                sha256,
-            });
-        }
-    }
-
-    Err(FsError::ConcurrentExternalChange)
-}
-
-/// Atomically publishes a new file (`If-Match: none`) via `linkat`, failing before touching
-/// the working path if `F_SETLEASE` is unavailable, or with `ConcurrentExternalChange` (`EEXIST`)
-/// if an external process created the target first.
 pub fn commit_temp_file_create(
     vault_root: &Path,
     trash_dir: &Path,
     rel_path: &str,
     temp_guard: &mut TempFileGuard,
     uploaded_sha256: &str,
+    use_trash: bool,
 ) -> Result<(i64, PutUndo), FsError> {
     commit_temp_file_create_with_policy(
         vault_root,
@@ -580,6 +367,7 @@ pub fn commit_temp_file_create(
         rel_path,
         temp_guard,
         uploaded_sha256,
+        use_trash,
         LeasePolicy::Mandatory,
     )
 }
@@ -590,6 +378,7 @@ fn commit_temp_file_create_with_policy(
     rel_path: &str,
     temp_guard: &mut TempFileGuard,
     uploaded_sha256: &str,
+    use_trash: bool,
     policy: LeasePolicy,
 ) -> Result<(i64, PutUndo), FsError> {
     let vault_fd = open_dir_no_follow(vault_root)?;
@@ -624,13 +413,12 @@ fn commit_temp_file_create_with_policy(
         created_sig: uploaded_sig,
         created_sha256: uploaded_sha256.to_string(),
         backup: None,
+        use_trash,
     };
     Ok((stat_mtime_ns(&st), undo))
 }
 
-/// Atomically exchanges the uploaded `.tmp` file with `vault_root/rel_path` using Linux
-/// `renameat2(RENAME_EXCHANGE)`, after confirming lease availability on both files BEFORE modifying
-/// the working file. Verifies the exact displaced file and archives it to `trash_dir`.
+#[allow(clippy::too_many_arguments)]
 pub fn commit_temp_file_replace(
     vault_root: &Path,
     trash_dir: &Path,
@@ -639,6 +427,7 @@ pub fn commit_temp_file_replace(
     uploaded_sha256: &str,
     expected_sig: &FileStatSig,
     expected_sha256: &str,
+    use_trash: bool,
 ) -> Result<(i64, PutUndo), FsError> {
     commit_temp_file_replace_with_policy(
         vault_root,
@@ -648,6 +437,7 @@ pub fn commit_temp_file_replace(
         uploaded_sha256,
         expected_sig,
         expected_sha256,
+        use_trash,
         LeasePolicy::Mandatory,
     )
 }
@@ -661,6 +451,7 @@ fn commit_temp_file_replace_with_policy(
     uploaded_sha256: &str,
     expected_sig: &FileStatSig,
     expected_sha256: &str,
+    use_trash: bool,
     policy: LeasePolicy,
 ) -> Result<(i64, PutUndo), FsError> {
     let vault_fd = open_dir_no_follow(vault_root)?;
@@ -683,7 +474,7 @@ fn commit_temp_file_replace_with_policy(
         Err(e) => return Err(e),
     }
 
-    // Refuse BEFORE `RENAME_EXCHANGE` if leases are unavailable or target has an active writer.
+    // Refuse BEFORE exchange if leases are unavailable or target has an active writer (Linux).
     let tmp_cstr = to_cstr(temp_guard.tmp_name())?;
     probe_read_lease(vault_fd.as_raw_fd(), &tmp_cstr, policy)?;
     probe_read_lease(parent_fd.as_raw_fd(), &leaf, policy)?;
@@ -698,6 +489,7 @@ fn commit_temp_file_replace_with_policy(
         temp_guard,
         uploaded_sha256,
         expected_sha256,
+        use_trash,
         policy,
     )
 }
@@ -713,13 +505,14 @@ fn exchange_and_archive_replace(
     temp_guard: &mut TempFileGuard,
     uploaded_sha256: &str,
     expected_sha256: &str,
+    use_trash: bool,
     policy: LeasePolicy,
 ) -> Result<(i64, PutUndo), FsError> {
     let tmp_cstr = to_cstr(temp_guard.tmp_name())?;
     let uploaded_sig = stat_sig(&fstatat_no_follow(vault_fd, &tmp_cstr)?);
 
     // Atomic VFS swap: `parent_fd/leaf` gets our upload, `vault_fd/tmp_cstr` gets the EXACT displaced entry.
-    match renameat2_raw(vault_fd, &tmp_cstr, parent_fd, leaf, libc::RENAME_EXCHANGE) {
+    match renameat_exchange(vault_fd, &tmp_cstr, parent_fd, leaf) {
         Ok(()) => {}
         Err(FsError::NotFound) => return Err(FsError::ConcurrentExternalChange),
         Err(e) => return Err(e),
@@ -737,6 +530,7 @@ fn exchange_and_archive_replace(
             &uploaded_sig,
             uploaded_sha256,
             temp_guard,
+            use_trash,
             policy,
             primary,
         )
@@ -755,14 +549,22 @@ fn exchange_and_archive_replace(
         return Err(swap_back(FsError::ConcurrentExternalChange));
     }
 
-    let backup = match archive_staged_to_trash(vault_root, trash_dir, vault_fd, &tmp_cstr, rel_path)
-    {
-        Ok(b) => b,
-        Err(err) => return Err(swap_back(err)),
+    let backup = if use_trash {
+        let b = match archive_staged_to_trash(vault_root, trash_dir, vault_fd, &tmp_cstr, rel_path)
+        {
+            Ok(b) => b,
+            Err(err) => return Err(swap_back(err)),
+        };
+        temp_guard.disarm();
+        DisplacedBackup::Trash(b)
+    } else {
+        // Keep the displaced file in the temp name on the same FS until SQLite commits.
+        let tmp_name = temp_guard.take_name();
+        DisplacedBackup::StagedTemp {
+            tmp_name,
+            rel_path: rel_path.to_string(),
+        }
     };
-
-    // `tmp_cstr` has been moved into `trash_dir`; disarm guard so Drop does not touch it.
-    temp_guard.disarm();
 
     let undo = PutUndo {
         vault_root: vault_root.to_path_buf(),
@@ -771,6 +573,7 @@ fn exchange_and_archive_replace(
         created_sig: uploaded_sig,
         created_sha256: uploaded_sha256.to_string(),
         backup: Some(backup),
+        use_trash,
     };
 
     let st = match fstatat_no_follow(parent_fd, leaf) {
@@ -789,14 +592,13 @@ fn exchange_and_archive_replace(
     Ok((stat_mtime_ns(&st), undo))
 }
 
-/// Atomically stages `vault_root/rel_path` onto a private temp name on the SAME filesystem after
-/// confirming lease availability, verifies SHA-256 against `expected_sha256`, and archives to `trash_dir`.
 pub fn delete_to_trash_checked(
     vault_root: &Path,
     trash_dir: &Path,
     rel_path: &str,
     expected_sig: &FileStatSig,
     expected_sha256: &str,
+    use_trash: bool,
 ) -> Result<DeleteUndo, FsError> {
     delete_to_trash_checked_with_policy(
         vault_root,
@@ -804,6 +606,7 @@ pub fn delete_to_trash_checked(
         rel_path,
         expected_sig,
         expected_sha256,
+        use_trash,
         LeasePolicy::Mandatory,
     )
 }
@@ -814,6 +617,7 @@ fn delete_to_trash_checked_with_policy(
     rel_path: &str,
     expected_sig: &FileStatSig,
     expected_sha256: &str,
+    use_trash: bool,
     policy: LeasePolicy,
 ) -> Result<DeleteUndo, FsError> {
     let vault_fd = open_dir_no_follow(vault_root)?;
@@ -846,6 +650,7 @@ fn delete_to_trash_checked_with_policy(
         &leaf,
         rel_path,
         expected_sha256,
+        use_trash,
         policy,
     )
 }
@@ -859,10 +664,12 @@ fn stage_verify_and_delete(
     leaf: &CStr,
     rel_path: &str,
     expected_sha256: &str,
+    use_trash: bool,
     policy: LeasePolicy,
 ) -> Result<DeleteUndo, FsError> {
     let suffix = hex_encode(&random_bytes::<12>().map_err(io::Error::other)?);
-    let stage_cstr = to_cstr(&format!(".plainsync-del-{suffix}.tmp"))?;
+    let stage_name = format!(".plainsync-del-{suffix}.tmp");
+    let stage_cstr = to_cstr(&stage_name)?;
 
     // Same-FS atomic rename detaches the exact current entry privately before any hash or cross-FS copy.
     match renameat_raw(parent_fd, leaf, vault_fd, &stage_cstr) {
@@ -872,13 +679,7 @@ fn stage_verify_and_delete(
     }
 
     let restore_staged = |primary: FsError| -> FsError {
-        if let Err(rb_err) = renameat2_raw(
-            vault_fd,
-            &stage_cstr,
-            parent_fd,
-            leaf,
-            libc::RENAME_NOREPLACE,
-        ) {
+        if let Err(rb_err) = renameat_noreplace(vault_fd, &stage_cstr, parent_fd, leaf) {
             tracing::error!(
                 error = ?rb_err,
                 primary = ?primary,
@@ -904,11 +705,19 @@ fn stage_verify_and_delete(
         return Err(restore_staged(FsError::ConcurrentExternalChange));
     }
 
-    let backup =
-        match archive_staged_to_trash(vault_root, trash_dir, vault_fd, &stage_cstr, rel_path) {
-            Ok(b) => b,
-            Err(err) => return Err(restore_staged(err)),
-        };
+    let backup = if use_trash {
+        let b =
+            match archive_staged_to_trash(vault_root, trash_dir, vault_fd, &stage_cstr, rel_path) {
+                Ok(b) => b,
+                Err(err) => return Err(restore_staged(err)),
+            };
+        DisplacedBackup::Trash(b)
+    } else {
+        DisplacedBackup::StagedTemp {
+            tmp_name: stage_name,
+            rel_path: rel_path.to_string(),
+        }
+    };
 
     cleanup_empty_parents_at(vault_fd, rel_path);
 
@@ -919,9 +728,6 @@ fn stage_verify_and_delete(
     })
 }
 
-/// Removes expired snapshot directories (`ps-<unix_ts>-<16hex>`) inside `trash_dir`
-/// and prunes empty subdirectories inside active `ps-*` snapshots without ever following
-/// symlinks or touching non-snapshot files/folders.
 pub fn cleanup_expired_trash(
     vault_root: &Path,
     trash_dir: &Path,
@@ -971,8 +777,6 @@ pub fn cleanup_expired_trash(
     Ok(removed)
 }
 
-/// Recursively removes empty subdirectories under `parent_fd/name` without following symlinks.
-/// Returns `Ok(true)` if `parent_fd/name` itself became empty and was removed.
 fn prune_empty_dir_tree_no_follow(parent_fd: libc::c_int, name: &CStr) -> Result<bool, FsError> {
     let dir_fd = openat_dir_no_follow(parent_fd, name)?;
     let children = read_dir_names_at(dir_fd.as_raw_fd())?;
@@ -997,51 +801,6 @@ fn prune_empty_dir_tree_no_follow(parent_fd: libc::c_int, name: &CStr) -> Result
     Ok(!has_remaining && unlinkat_raw(parent_fd, name, libc::AT_REMOVEDIR).is_ok())
 }
 
-/// Strict snapshot directory format: `ps-<10+ digit unix_ts>-<16 lowercase hex chars>`.
-pub fn parse_snapshot_timestamp(name: &str) -> Option<u64> {
-    let rest = name.strip_prefix(SNAPSHOT_PREFIX)?;
-    let (ts_part, hex_part) = rest.split_once('-')?;
-    if ts_part.len() < 10 || !ts_part.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if hex_part.len() != SNAPSHOT_HEX_LEN
-        || !hex_part
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return None;
-    }
-    let ts = ts_part.parse::<u64>().ok()?;
-    if ts < 1_000_000_000 {
-        return None;
-    }
-    Some(ts)
-}
-
-pub fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn create_unlinked_snapshot_file(vault_fd: libc::c_int) -> Result<fs::File, FsError> {
-    let suffix = hex_encode(&random_bytes::<12>().map_err(io::Error::other)?);
-    let name = format!(".plainsync-get-{suffix}.tmp");
-    let c_name = to_cstr(&name)?;
-    let fd = openat_raw(
-        vault_fd,
-        &c_name,
-        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        0o600,
-    )?;
-    // Unlink immediately while holding the open fd so the kernel auto-reclaims it on close or crash.
-    let _ = unlinkat_raw(vault_fd, &c_name, 0);
-    Ok(fs::File::from(fd))
-}
-
-/// Opens `dir_fd/name` with `O_NOFOLLOW | O_NONBLOCK`, acquires an `F_RDLCK` lease,
-/// verifies `fstat` stability and unbroken lease across hashing, and returns SHA-256.
 fn hash_regular_file_at(dir_fd: libc::c_int, name: &CStr) -> Result<String, FsError> {
     hash_regular_file_at_with_policy(dir_fd, name, LeasePolicy::Mandatory)
 }
@@ -1076,98 +835,132 @@ fn hash_regular_file_at_with_policy(
     Ok(sha)
 }
 
-static SIGIO_INIT: OnceLock<Result<(), i32>> = OnceLock::new();
-
-extern "C" fn sigio_lease_break_handler(_sig: libc::c_int) {
-    // Overrides default SIGIO process termination; lease breaks are checked per-fd via F_GETLEASE.
-}
-
-fn ensure_sigio_handler_installed() -> Result<(), FsError> {
-    SIGIO_INIT
-        .get_or_init(|| unsafe {
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = sigio_lease_break_handler as *const () as usize;
-            libc::sigemptyset(&mut sa.sa_mask);
-            sa.sa_flags = libc::SA_RESTART;
-            if libc::sigaction(libc::SIGIO, &sa, std::ptr::null_mut()) != 0 {
-                return Err(*libc::__errno_location());
-            }
-            Ok(())
-        })
-        .map_err(|errno| FsError::Io(io::Error::from_raw_os_error(errno)))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeasePolicy {
-    /// Production policy: `F_SETLEASE(F_RDLCK)` MUST succeed; any error fails closed.
+    /// Production policy: on Linux `F_SETLEASE(F_RDLCK)` MUST succeed; any error fails closed.
     Mandatory,
     /// Test-only simulation of `F_SETLEASE` returning non-`EAGAIN` (e.g. `EACCES` on foreign UID).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     SimulateUnavailable,
 }
 
-/// RAII Linux `F_RDLCK` file lease guard. Must always be declared AFTER its owning `fs::File`
-/// so reverse drop order unlocks the lease before the fd is closed.
-struct ReadLease {
-    fd: libc::c_int,
-    active: bool,
-}
+#[cfg(target_os = "linux")]
+mod lease {
+    use std::io;
+    use std::sync::OnceLock;
 
-impl ReadLease {
-    fn acquire_with_policy(fd: libc::c_int, policy: LeasePolicy) -> Result<Self, FsError> {
-        ensure_sigio_handler_installed()?;
-        #[cfg(test)]
-        if policy == LeasePolicy::SimulateUnavailable {
-            return Err(FsError::Io(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "F_SETLEASE unavailable (simulated)",
-            )));
-        }
-        let _ = policy;
-        let rc = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::WouldBlock {
-                // Another process currently holds an open writable fd to this inode.
-                return Err(FsError::ConcurrentExternalChange);
+    use super::{FsError, LeasePolicy};
+
+    static SIGIO_INIT: OnceLock<Result<(), i32>> = OnceLock::new();
+
+    extern "C" fn sigio_lease_break_handler(_sig: libc::c_int) {
+        // Overrides default SIGIO process termination; lease breaks are checked per-fd via F_GETLEASE.
+    }
+
+    fn ensure_sigio_handler_installed() -> Result<(), FsError> {
+        SIGIO_INIT
+            .get_or_init(|| unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = sigio_lease_break_handler as *const () as usize;
+                libc::sigemptyset(&mut sa.sa_mask);
+                sa.sa_flags = libc::SA_RESTART;
+                if libc::sigaction(libc::SIGIO, &sa, std::ptr::null_mut()) != 0 {
+                    return Err(io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO));
+                }
+                Ok(())
+            })
+            .map_err(|errno| FsError::Io(io::Error::from_raw_os_error(errno)))
+    }
+
+    /// RAII Linux `F_RDLCK` file lease guard. Must always be declared AFTER its owning `fs::File`
+    /// so reverse drop order unlocks the lease before the fd is closed.
+    pub(super) struct ReadLease {
+        fd: libc::c_int,
+        active: bool,
+    }
+
+    impl ReadLease {
+        pub(super) fn acquire_with_policy(
+            fd: libc::c_int,
+            policy: LeasePolicy,
+        ) -> Result<Self, FsError> {
+            ensure_sigio_handler_installed()?;
+            #[cfg(test)]
+            if policy == LeasePolicy::SimulateUnavailable {
+                return Err(FsError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "F_SETLEASE unavailable (simulated)",
+                )));
             }
-            // Any other error (EACCES on foreign UID, EINVAL/EOPNOTSUPP on unsupported FS):
-            // refuse before mutating or unlinking files.
-            return Err(FsError::Io(io::Error::new(
-                err.kind(),
-                format!("F_SETLEASE unavailable: {err}"),
-            )));
+            let _ = policy;
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    // Another process currently holds an open writable fd to this inode.
+                    return Err(FsError::ConcurrentExternalChange);
+                }
+                return Err(FsError::Io(io::Error::new(
+                    err.kind(),
+                    format!("F_SETLEASE unavailable: {err}"),
+                )));
+            }
+            Ok(Self { fd, active: true })
         }
-        Ok(Self { fd, active: true })
-    }
 
-    /// Returns true ONLY if the kernel still reports an unbroken `F_RDLCK` lease on `self.fd`.
-    fn is_intact(&self) -> bool {
-        if !self.active {
-            return false;
+        pub(super) fn is_intact(&self) -> bool {
+            if !self.active {
+                return false;
+            }
+            unsafe { libc::fcntl(self.fd, libc::F_GETLEASE) == libc::F_RDLCK }
         }
-        unsafe { libc::fcntl(self.fd, libc::F_GETLEASE) == libc::F_RDLCK }
+
+        pub(super) fn release(mut self) {
+            self.unlock_now();
+        }
+
+        fn unlock_now(&mut self) {
+            if self.active {
+                self.active = false;
+                let _ = unsafe { libc::fcntl(self.fd, libc::F_SETLEASE, libc::F_UNLCK) };
+            }
+        }
     }
 
-    fn release(mut self) {
-        self.unlock_now();
-    }
-
-    fn unlock_now(&mut self) {
-        if self.active {
-            self.active = false;
-            let _ = unsafe { libc::fcntl(self.fd, libc::F_SETLEASE, libc::F_UNLCK) };
+    impl Drop for ReadLease {
+        fn drop(&mut self) {
+            self.unlock_now();
         }
     }
 }
 
-impl Drop for ReadLease {
-    fn drop(&mut self) {
-        self.unlock_now();
+#[cfg(not(target_os = "linux"))]
+mod lease {
+    use super::{FsError, LeasePolicy};
+
+    // shortcut: non-Linux Unix (macOS) has no F_SETLEASE equivalent; relies on stat + SHA-256 verification and rollback.
+    pub(super) struct ReadLease;
+
+    impl ReadLease {
+        pub(super) fn acquire_with_policy(
+            _fd: libc::c_int,
+            _policy: LeasePolicy,
+        ) -> Result<Self, FsError> {
+            Ok(Self)
+        }
+
+        pub(super) fn is_intact(&self) -> bool {
+            true
+        }
+
+        pub(super) fn release(self) {}
     }
 }
 
-/// Checks BEFORE touching the working file that `F_SETLEASE(F_RDLCK)` succeeds on `dir_fd/name`.
+use lease::ReadLease;
+
 fn probe_read_lease(dir_fd: libc::c_int, name: &CStr, policy: LeasePolicy) -> Result<(), FsError> {
     let fd = openat_raw(
         dir_fd,
@@ -1185,23 +978,6 @@ fn probe_read_lease(dir_fd: libc::c_int, name: &CStr, policy: LeasePolicy) -> Re
     Ok(())
 }
 
-fn hash_reader(reader: &mut impl Read) -> Result<(String, u64), FsError> {
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total: u64 = 0;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total = total.saturating_add(n as u64);
-    }
-    Ok((hex_encode(&hasher.finalize()), total))
-}
-
-/// Moves a private verified staged file (`stage_dir_fd/stage_name`) into `trash_dir/ps-<ts>-<16hex>/<rel_path>`.
-/// Uses atomic `renameat` on the same filesystem, or safe copy+sync+unlink from the private file on `EXDEV`.
 fn archive_staged_to_trash(
     vault_root: &Path,
     trash_dir: &Path,
@@ -1271,30 +1047,28 @@ fn rollback_exchanged_replace(
     uploaded_sig: &FileStatSig,
     uploaded_sha256: &str,
     temp_guard: &mut TempFileGuard,
+    use_trash: bool,
     policy: LeasePolicy,
     primary: FsError,
 ) -> FsError {
-    // Fast check: if an external editor already replaced/modified `parent_fd/leaf`, do NOT
-    // overwrite the editor's newer version; preserve the displaced old file without deleting it.
     let live_still_ours = matches!(
         fstatat_no_follow(parent_fd, leaf),
         Ok(st) if stat_matches_upload(&st, uploaded_sig)
     );
     if !live_still_ours {
         preserve_non_upload_temp(
-            vault_root, trash_dir, vault_fd, tmp_cstr, rel_path, temp_guard,
+            vault_root, trash_dir, vault_fd, tmp_cstr, rel_path, temp_guard, use_trash,
         );
         return primary;
     }
 
-    if let Err(rb_err) = renameat2_raw(vault_fd, tmp_cstr, parent_fd, leaf, libc::RENAME_EXCHANGE) {
+    if let Err(rb_err) = renameat_exchange(vault_fd, tmp_cstr, parent_fd, leaf) {
         tracing::error!(
             error = ?rb_err,
             primary = ?primary,
             path = rel_path,
             "failed to swap displaced file back after PUT verification failure"
         );
-        // Disarm guard so the displaced file at `tmp_cstr` is NOT deleted on drop.
         temp_guard.disarm();
         return FsError::Io(io::Error::other(format!(
             "failed to restore displaced file after error ({primary:?}): {rb_err:?}"
@@ -1307,15 +1081,13 @@ fn rollback_exchanged_replace(
             return primary;
         }
         UnlinkCheck::LeaseUnavailable => {
-            // The previous file is already restored at `parent_fd/leaf`. Never swap our rejected
-            // upload back onto the working path when leases are unavailable.
             temp_guard.disarm();
             return primary;
         }
         UnlinkCheck::ModifiedExternally => {}
     }
 
-    if let Err(re_err) = renameat2_raw(vault_fd, tmp_cstr, parent_fd, leaf, libc::RENAME_EXCHANGE) {
+    if let Err(re_err) = renameat_exchange(vault_fd, tmp_cstr, parent_fd, leaf) {
         tracing::error!(
             error = ?re_err,
             path = rel_path,
@@ -1327,33 +1099,28 @@ fn rollback_exchanged_replace(
         )));
     }
     preserve_non_upload_temp(
-        vault_root, trash_dir, vault_fd, tmp_cstr, rel_path, temp_guard,
+        vault_root, trash_dir, vault_fd, tmp_cstr, rel_path, temp_guard, use_trash,
     );
 
     primary
 }
 
 fn stat_matches_upload(st: &libc::stat, uploaded_sig: &FileStatSig) -> bool {
+    let (dev, ino) = stat_dev_ino(st);
     (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-        && st.st_dev == uploaded_sig.dev
-        && st.st_ino == uploaded_sig.ino
+        && dev == uploaded_sig.dev
+        && ino == uploaded_sig.ino
         && st.st_size.max(0) as u64 == uploaded_sig.size
         && stat_mtime_ns(st) == uploaded_sig.mtime_ns
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnlinkCheck {
-    /// Confirmed our exact unmodified file under an unbroken lease and unlinked it.
     Unlinked,
-    /// File matches our cancelled upload, but `F_SETLEASE` is unavailable (do not re-publish).
     LeaseUnavailable,
-    /// External editor modified/replaced the file or holds an active write fd (`EAGAIN`).
     ModifiedExternally,
 }
 
-/// Verifies that `dir_fd/name` matches `(expected_sig, expected_sha256)` under a mandatory unbroken
-/// `F_RDLCK` lease and stable `fstat` before/after hashing, and ONLY THEN unlinks `dir_fd/name`
-/// while still holding the read lease.
 fn verify_and_unlink_upload(
     dir_fd: libc::c_int,
     name: &CStr,
@@ -1382,8 +1149,6 @@ fn verify_and_unlink_upload(
         Ok(l) => l,
         Err(FsError::ConcurrentExternalChange) => return UnlinkCheck::ModifiedExternally,
         Err(_) => {
-            // Lease subsystem unavailable (e.g. foreign UID / unsupported FS): check content only
-            // so callers distinguish our own rejected upload from an external editor's replacement.
             return if file_matches_hash(&mut file, &stat_sig(&st_before), expected_sha256) {
                 UnlinkCheck::LeaseUnavailable
             } else {
@@ -1396,7 +1161,7 @@ fn verify_and_unlink_upload(
     let verified = file_matches_hash(&mut file, &sig_before, expected_sha256)
         && matches!(
             fstatat_no_follow(dir_fd, name),
-            Ok(st) if st.st_dev == expected_sig.dev && st.st_ino == expected_sig.ino
+            Ok(st) if stat_dev_ino(&st) == (expected_sig.dev, expected_sig.ino)
         )
         && lease.is_intact();
 
@@ -1428,8 +1193,6 @@ fn file_matches_hash(file: &mut fs::File, sig_before: &FileStatSig, expected_sha
     sig_after == *sig_before && read_bytes == sig_after.size && sha == expected_sha256
 }
 
-/// Never deletes a non-upload file sitting at `tmp_cstr`: archives it to `trash_dir` if possible,
-/// otherwise disarms `temp_guard` so `Drop` leaves it intact on disk rather than destroying data.
 fn preserve_non_upload_temp(
     vault_root: &Path,
     trash_dir: &Path,
@@ -1437,20 +1200,29 @@ fn preserve_non_upload_temp(
     tmp_cstr: &CStr,
     rel_path: &str,
     temp_guard: &mut TempFileGuard,
+    use_trash: bool,
 ) {
-    if let Err(err) = archive_staged_to_trash(vault_root, trash_dir, vault_fd, tmp_cstr, rel_path) {
-        tracing::error!(
-            error = ?err,
+    if use_trash {
+        if let Err(err) =
+            archive_staged_to_trash(vault_root, trash_dir, vault_fd, tmp_cstr, rel_path)
+        {
+            tracing::error!(
+                error = ?err,
+                path = rel_path,
+                tmp = ?tmp_cstr,
+                "failed to archive displaced non-upload file during rollback; keeping temp file"
+            );
+        }
+    } else {
+        tracing::warn!(
             path = rel_path,
             tmp = ?tmp_cstr,
-            "failed to archive displaced non-upload file during rollback; keeping temp file"
+            "trash disabled; keeping displaced file in temp name after concurrent save"
         );
     }
     temp_guard.disarm();
 }
 
-/// Rolls back a newly created PUT file ONLY after detaching it and verifying it is still our exact
-/// unmodified upload; any concurrent external modification or replacement is preserved.
 fn rollback_put_create(
     vault_fd: &OwnedFd,
     vault_root: &Path,
@@ -1458,6 +1230,7 @@ fn rollback_put_create(
     rel_path: &str,
     created_sig: &FileStatSig,
     created_sha256: &str,
+    use_trash: bool,
 ) -> Result<(), FsError> {
     let (parent_fd, leaf) = match open_parent_dir_no_follow(vault_fd.as_raw_fd(), rel_path, false) {
         Ok(pair) => pair,
@@ -1491,27 +1264,22 @@ fn rollback_put_create(
             Ok(())
         }
         UnlinkCheck::LeaseUnavailable => {
-            // File was detached from the working path (not published); leave `.tmp` un-deleted.
             cleanup_empty_parents_at(vault_fd.as_raw_fd(), rel_path);
             Ok(())
         }
         UnlinkCheck::ModifiedExternally => {
-            match renameat2_raw(
-                vault_fd.as_raw_fd(),
-                &rb_cstr,
-                parent_fd.as_raw_fd(),
-                &leaf,
-                libc::RENAME_NOREPLACE,
-            ) {
+            match renameat_noreplace(vault_fd.as_raw_fd(), &rb_cstr, parent_fd.as_raw_fd(), &leaf) {
                 Ok(()) => Ok(()),
                 Err(FsError::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    archive_staged_to_trash(
-                        vault_root,
-                        trash_dir,
-                        vault_fd.as_raw_fd(),
-                        &rb_cstr,
-                        rel_path,
-                    )?;
+                    if use_trash {
+                        archive_staged_to_trash(
+                            vault_root,
+                            trash_dir,
+                            vault_fd.as_raw_fd(),
+                            &rb_cstr,
+                            rel_path,
+                        )?;
+                    }
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -1520,8 +1288,78 @@ fn rollback_put_create(
     }
 }
 
-/// Rolls back an overwrite PUT by restoring `backup` via `RENAME_EXCHANGE` and removing the
-/// displaced target ONLY if verified to be our exact unmodified upload.
+fn rollback_put_overwrite_staged(
+    vault_fd: &OwnedFd,
+    rel_path: &str,
+    created_sig: &FileStatSig,
+    created_sha256: &str,
+    tmp_name: &str,
+) -> Result<(), FsError> {
+    let rb_cstr = to_cstr(tmp_name)?;
+    let (parent_fd, leaf) = match open_parent_dir_no_follow(vault_fd.as_raw_fd(), rel_path, false) {
+        Ok(pair) => pair,
+        Err(FsError::NotFound) => {
+            return restore_staged_noreplace(vault_fd, tmp_name, rel_path);
+        }
+        Err(e) => return Err(e),
+    };
+
+    match fstatat_no_follow(parent_fd.as_raw_fd(), &leaf) {
+        Ok(st) if stat_matches_upload(&st, created_sig) => {}
+        Ok(_) => {
+            // External editor already replaced the file; trash is disabled so drop the old temp.
+            let _ = unlinkat_raw(vault_fd.as_raw_fd(), &rb_cstr, 0);
+            return Ok(());
+        }
+        Err(FsError::NotFound) => {
+            return restore_staged_noreplace(vault_fd, tmp_name, rel_path);
+        }
+        Err(e) => return Err(e),
+    }
+
+    renameat_exchange(vault_fd.as_raw_fd(), &rb_cstr, parent_fd.as_raw_fd(), &leaf)?;
+
+    match verify_and_unlink_upload(
+        vault_fd.as_raw_fd(),
+        &rb_cstr,
+        created_sig,
+        created_sha256,
+        LeasePolicy::Mandatory,
+    ) {
+        UnlinkCheck::Unlinked | UnlinkCheck::LeaseUnavailable => Ok(()),
+        UnlinkCheck::ModifiedExternally => {
+            // Displaced entry was modified externally right before swap: put editor's version back.
+            renameat_exchange(vault_fd.as_raw_fd(), &rb_cstr, parent_fd.as_raw_fd(), &leaf)?;
+            let _ = unlinkat_raw(vault_fd.as_raw_fd(), &rb_cstr, 0);
+            Ok(())
+        }
+    }
+}
+
+fn restore_staged_noreplace(
+    vault_fd: &OwnedFd,
+    tmp_name: &str,
+    rel_path: &str,
+) -> Result<(), FsError> {
+    let stage_cstr = to_cstr(tmp_name)?;
+    let (dst_parent_fd, dst_leaf) =
+        open_parent_dir_no_follow(vault_fd.as_raw_fd(), rel_path, true)?;
+    match renameat_noreplace(
+        vault_fd.as_raw_fd(),
+        &stage_cstr,
+        dst_parent_fd.as_raw_fd(),
+        &dst_leaf,
+    ) {
+        Ok(()) => Ok(()),
+        Err(FsError::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+            // Target path recreated externally; keep the new file and remove our temp backup.
+            let _ = unlinkat_raw(vault_fd.as_raw_fd(), &stage_cstr, 0);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn rollback_put_overwrite(
     vault_fd: &OwnedFd,
     vault_root: &Path,
@@ -1541,7 +1379,6 @@ fn rollback_put_overwrite(
 
     match fstatat_no_follow(parent_fd.as_raw_fd(), &leaf) {
         Ok(st) if stat_matches_upload(&st, created_sig) => {}
-        // External edit/replacement already visible: keep editor's file and keep backup in trash.
         Ok(_) => return Ok(()),
         Err(FsError::NotFound) => {
             return restore_from_trash_noreplace(vault_fd, vault_root, trash_dir, backup);
@@ -1594,13 +1431,9 @@ fn rollback_put_overwrite(
         }
     };
 
-    if let Err(err) = renameat2_raw(
-        vault_fd.as_raw_fd(),
-        &rb_cstr,
-        parent_fd.as_raw_fd(),
-        &leaf,
-        libc::RENAME_EXCHANGE,
-    ) {
+    if let Err(err) =
+        renameat_exchange(vault_fd.as_raw_fd(), &rb_cstr, parent_fd.as_raw_fd(), &leaf)
+    {
         if moved_out_of_trash {
             let _ = renameat_raw(
                 vault_fd.as_raw_fd(),
@@ -1625,19 +1458,9 @@ fn rollback_put_overwrite(
             let _ = remove_dir_tree_no_follow(trash_root_fd.as_raw_fd(), &c_snap);
             Ok(())
         }
-        UnlinkCheck::LeaseUnavailable => {
-            // Backup is already restored at `parent_fd/leaf`; never swap rejected upload back.
-            Ok(())
-        }
+        UnlinkCheck::LeaseUnavailable => Ok(()),
         UnlinkCheck::ModifiedExternally => {
-            // Displaced entry was modified/replaced externally right before RENAME_EXCHANGE: swap it back.
-            renameat2_raw(
-                vault_fd.as_raw_fd(),
-                &rb_cstr,
-                parent_fd.as_raw_fd(),
-                &leaf,
-                libc::RENAME_EXCHANGE,
-            )?;
+            renameat_exchange(vault_fd.as_raw_fd(), &rb_cstr, parent_fd.as_raw_fd(), &leaf)?;
             if let Some((staged_sig, staged_sha)) = staged_copy {
                 if verify_and_unlink_upload(
                     vault_fd.as_raw_fd(),
@@ -1647,13 +1470,11 @@ fn rollback_put_overwrite(
                     LeasePolicy::Mandatory,
                 ) == UnlinkCheck::ModifiedExternally
                 {
-                    // A second concurrent save displaced into `rb_cstr`: put it back live and archive the prior one.
-                    let _ = renameat2_raw(
+                    let _ = renameat_exchange(
                         vault_fd.as_raw_fd(),
                         &rb_cstr,
                         parent_fd.as_raw_fd(),
                         &leaf,
-                        libc::RENAME_EXCHANGE,
                     );
                     let _ = archive_staged_to_trash(
                         vault_root,
@@ -1664,12 +1485,11 @@ fn rollback_put_overwrite(
                     );
                 }
             } else {
-                let _ = renameat2_raw(
+                let _ = renameat_noreplace(
                     vault_fd.as_raw_fd(),
                     &rb_cstr,
                     src_parent_fd.as_raw_fd(),
                     &src_leaf,
-                    libc::RENAME_NOREPLACE,
                 );
             }
             Ok(())
@@ -1677,9 +1497,6 @@ fn rollback_put_overwrite(
     }
 }
 
-/// Restores a deleted file from `trash_dir` using `RENAME_NOREPLACE`. If an external process
-/// already created a new file at the target path (`EEXIST`), leaves the new external file
-/// untouched and preserves the backup inside `trash_dir`.
 fn restore_from_trash_noreplace(
     vault_fd: &OwnedFd,
     vault_root: &Path,
@@ -1694,12 +1511,11 @@ fn restore_from_trash_noreplace(
     let (dst_parent_fd, dst_leaf) =
         open_parent_dir_no_follow(vault_fd.as_raw_fd(), &backup.rel_path, true)?;
 
-    match renameat2_raw(
+    match renameat_noreplace(
         src_parent_fd.as_raw_fd(),
         &src_leaf,
         dst_parent_fd.as_raw_fd(),
         &dst_leaf,
-        libc::RENAME_NOREPLACE,
     ) {
         Ok(()) => {}
         Err(FsError::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -1719,12 +1535,11 @@ fn restore_from_trash_noreplace(
                 vault_fd.as_raw_fd(),
                 &tmp_cstr,
             )?;
-            match renameat2_raw(
+            match renameat_noreplace(
                 vault_fd.as_raw_fd(),
                 &tmp_cstr,
                 dst_parent_fd.as_raw_fd(),
                 &dst_leaf,
-                libc::RENAME_NOREPLACE,
             ) {
                 Ok(()) => {}
                 Err(FsError::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -1744,8 +1559,6 @@ fn restore_from_trash_noreplace(
     Ok(())
 }
 
-/// Copies `src_dir_fd/src_name` to `dst_dir_fd/dst_name` across filesystems and unlinks the source
-/// ONLY while holding an unbroken `F_RDLCK` lease with stable `fstat` through `sync_data`.
 fn move_across_fs_checked(
     src_dir_fd: libc::c_int,
     src_name: &CStr,
@@ -1817,8 +1630,7 @@ fn move_across_fs_checked_with_hook(
             (Ok(st_after), Ok(st_entry))
                 if stat_sig(&st_after) == sig_before
                     && copied_bytes == sig_before.size
-                    && st_entry.st_dev == sig_before.dev
-                    && st_entry.st_ino == sig_before.ino
+                    && stat_dev_ino(&st_entry) == (sig_before.dev, sig_before.ino)
         );
 
     if !stable {
@@ -1883,7 +1695,6 @@ fn open_trash_root(
         return Ok(cur_fd);
     }
 
-    // External trash_dir: walk every component from '/' with O_DIRECTORY | O_NOFOLLOW.
     let c_root = CString::new("/").expect("static '/' has no NUL");
     let mut cur_fd = openat_raw(
         libc::AT_FDCWD,
@@ -1934,7 +1745,6 @@ fn openat_dir_no_follow(dir_fd: libc::c_int, name: &CStr) -> Result<OwnedFd, FsE
     ) {
         Ok(fd) => Ok(fd),
         Err(FsError::Conflict(msg)) => {
-            // Linux may return ENOTDIR instead of ELOOP for O_DIRECTORY | O_NOFOLLOW on a symlink.
             if let Ok(st) = fstatat_no_follow(dir_fd, name)
                 && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
             {
@@ -2031,7 +1841,6 @@ fn remove_dir_tree_no_follow(parent_fd: libc::c_int, name: &CStr) -> Result<(), 
         if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
             remove_dir_tree_no_follow(dir_fd.as_raw_fd(), &child)?;
         } else {
-            // Unlinks regular files and symlinks directly without following symlinks.
             unlinkat_raw(dir_fd.as_raw_fd(), &child, 0)?;
         }
     }
@@ -2049,6 +1858,22 @@ impl Drop for DirStream {
     }
 }
 
+fn clear_errno() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
+    unsafe {
+        *libc::__error() = 0;
+    }
+}
+
 fn read_dir_names_at(dir_fd: libc::c_int) -> Result<Vec<CString>, FsError> {
     let dup = dup_cloexec(dir_fd)?;
     let raw_dup = dup.as_raw_fd();
@@ -2056,16 +1881,13 @@ fn read_dir_names_at(dir_fd: libc::c_int) -> Result<Vec<CString>, FsError> {
     if ptr.is_null() {
         return Err(FsError::from(io::Error::last_os_error()));
     }
-    // Ownership of `raw_dup` transferred to `DIR*`; prevent double-close on `dup`.
     std::mem::forget(dup);
     let stream = DirStream(ptr);
 
     let mut out = Vec::new();
     loop {
-        let ent = unsafe {
-            *libc::__errno_location() = 0;
-            libc::readdir(stream.0)
-        };
+        clear_errno();
+        let ent = unsafe { libc::readdir(stream.0) };
         if ent.is_null() {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(0) {
@@ -2143,22 +1965,70 @@ fn renameat_raw(
     Ok(())
 }
 
-fn renameat2_raw(
+fn renameat_exchange(
     old_dir: libc::c_int,
     old_name: &CStr,
     new_dir: libc::c_int,
     new_name: &CStr,
-    flags: libc::c_uint,
 ) -> Result<(), FsError> {
+    #[cfg(target_os = "linux")]
     let rc = unsafe {
         libc::renameat2(
             old_dir,
             old_name.as_ptr(),
             new_dir,
             new_name.as_ptr(),
-            flags,
+            libc::RENAME_EXCHANGE,
         )
     };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe {
+        libc::renameatx_np(
+            old_dir,
+            old_name.as_ptr(),
+            new_dir,
+            new_name.as_ptr(),
+            libc::RENAME_SWAP,
+        )
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    compile_error!("unsupported Unix OS: atomic rename exchange requires Linux or macOS");
+
+    if rc != 0 {
+        return Err(FsError::from(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn renameat_noreplace(
+    old_dir: libc::c_int,
+    old_name: &CStr,
+    new_dir: libc::c_int,
+    new_name: &CStr,
+) -> Result<(), FsError> {
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::renameat2(
+            old_dir,
+            old_name.as_ptr(),
+            new_dir,
+            new_name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe {
+        libc::renameatx_np(
+            old_dir,
+            old_name.as_ptr(),
+            new_dir,
+            new_name.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    compile_error!("unsupported Unix OS: atomic noreplace rename requires Linux or macOS");
+
     if rc != 0 {
         return Err(FsError::from(io::Error::last_os_error()));
     }
@@ -2198,37 +2068,48 @@ fn is_cross_device(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::CrossesDevices || err.raw_os_error() == Some(libc::EXDEV)
 }
 
+#[allow(clippy::unnecessary_cast)]
+fn stat_dev_ino(st: &libc::stat) -> (u64, u64) {
+    (st.st_dev as u64, st.st_ino as u64)
+}
+
 fn stat_sig(st: &libc::stat) -> FileStatSig {
+    let (dev, ino) = stat_dev_ino(st);
     FileStatSig {
-        dev: st.st_dev,
-        ino: st.st_ino,
+        dev,
+        ino,
         size: st.st_size.max(0) as u64,
         mtime_ns: stat_mtime_ns(st),
         ctime_ns: stat_ctime_ns(st),
     }
 }
 
+#[allow(clippy::unnecessary_cast)]
 fn stat_mtime_ns(st: &libc::stat) -> i64 {
-    if st.st_mtime < 0 {
+    let sec = st.st_mtime as i64;
+    if sec < 0 {
         return 0;
     }
-    st.st_mtime
-        .saturating_mul(1_000_000_000)
-        .saturating_add(st.st_mtime_nsec)
+    sec.saturating_mul(1_000_000_000)
+        .saturating_add(st.st_mtime_nsec as i64)
 }
 
+#[allow(clippy::unnecessary_cast)]
 fn stat_ctime_ns(st: &libc::stat) -> i64 {
-    if st.st_ctime < 0 {
+    let sec = st.st_ctime as i64;
+    if sec < 0 {
         return 0;
     }
-    st.st_ctime
-        .saturating_mul(1_000_000_000)
-        .saturating_add(st.st_ctime_nsec)
+    sec.saturating_mul(1_000_000_000)
+        .saturating_add(st.st_ctime_nsec as i64)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
+    use crate::storage::{DiskInspect, inspect_file_state};
     use crate::token::sha256_bytes;
 
     struct LocalTmp(PathBuf);
@@ -2266,8 +2147,6 @@ mod tests {
         let leaf = to_cstr("doc.md").unwrap();
         let stale_sha = hex_encode(&sha256_bytes(b"old-version-before-editor"));
 
-        // Directly invokes post-exchange verification with a mismatched hash, proving that
-        // RENAME_EXCHANGE captures the actual displaced file and swaps it back untouched.
         let res = exchange_and_archive_replace(
             vault_fd.as_raw_fd(),
             &vault,
@@ -2278,6 +2157,7 @@ mod tests {
             &mut guard,
             &upload_sha,
             &stale_sha,
+            true,
             LeasePolicy::Mandatory,
         );
         assert!(matches!(res, Err(FsError::ConcurrentExternalChange)));
@@ -2295,7 +2175,6 @@ mod tests {
 
     #[test]
     fn swap_back_preserves_concurrent_editor_save_on_atomic_and_inplace_edits() {
-        // Case 1: Editor atomically saves a new file after RENAME_EXCHANGE, then trash fails.
         let dir = LocalTmp::new("swap-back-atomic");
         let vault = dir.0.join("vault");
         let bad_trash = dir.0.join("trash_is_file");
@@ -2315,21 +2194,11 @@ mod tests {
         let tmp_cstr = to_cstr(guard.tmp_name()).unwrap();
         let uploaded_sig = stat_sig(&fstatat_no_follow(vault_fd.as_raw_fd(), &tmp_cstr).unwrap());
 
-        // Step 1: RENAME_EXCHANGE puts `upload` at `doc.md`, `orig` at `tmp_cstr`.
-        renameat2_raw(
-            vault_fd.as_raw_fd(),
-            &tmp_cstr,
-            vault_fd.as_raw_fd(),
-            &leaf,
-            libc::RENAME_EXCHANGE,
-        )
-        .unwrap();
+        renameat_exchange(vault_fd.as_raw_fd(), &tmp_cstr, vault_fd.as_raw_fd(), &leaf).unwrap();
 
-        // Step 2: External editor atomically replaces `doc.md` with `editor_new`.
         fs::write(vault.join("editor.swap"), editor_new).unwrap();
         fs::rename(vault.join("editor.swap"), vault.join("doc.md")).unwrap();
 
-        // Step 3: Archiving fails -> rollback_exchanged_replace runs.
         let err = rollback_exchanged_replace(
             vault_fd.as_raw_fd(),
             &vault,
@@ -2341,29 +2210,27 @@ mod tests {
             &uploaded_sig,
             &upload_sha,
             &mut guard,
+            true,
             LeasePolicy::Mandatory,
             FsError::Conflict("simulated trash error".into()),
         );
         assert!(matches!(err, FsError::Conflict(_)));
         drop(guard);
 
-        // Editor's concurrent save MUST survive at `doc.md`, AND `orig` was NOT deleted!
         assert_eq!(fs::read(vault.join("doc.md")).unwrap(), editor_new);
         assert_eq!(
             fs::read(vault.join(tmp_cstr.to_str().unwrap())).unwrap(),
             orig
         );
 
-        // Case 2: Editor modifies `doc.md` IN PLACE with same length and same mtime (bypasses stat
-        // pre-check, hitting post-RENAME_EXCHANGE hash check + re-exchange restore!).
         let dir2 = LocalTmp::new("swap-back-inplace");
         let vault2 = dir2.0.join("vault");
         let trash2 = vault2.join(".sync-trash");
         fs::create_dir_all(&vault2).unwrap();
 
         let orig2 = b"original-22";
-        let upload2 = b"AAAA-111111"; // 11 bytes
-        let edited2 = b"BBBB-222222"; // exact same 11 bytes!
+        let upload2 = b"AAAA-111111";
+        let edited2 = b"BBBB-222222";
         let upload2_sha = hex_encode(&sha256_bytes(upload2));
         fs::write(vault2.join("doc.md"), orig2).unwrap();
 
@@ -2374,17 +2241,14 @@ mod tests {
         let uploaded2_sig =
             stat_sig(&fstatat_no_follow(vault2_fd.as_raw_fd(), &tmp2_cstr).unwrap());
 
-        renameat2_raw(
+        renameat_exchange(
             vault2_fd.as_raw_fd(),
             &tmp2_cstr,
             vault2_fd.as_raw_fd(),
             &leaf,
-            libc::RENAME_EXCHANGE,
         )
         .unwrap();
 
-        // Overwrite `doc.md` in-place with identical size and force matching mtime to exercise the
-        // definitive post-exchange SHA-256 verification path.
         let mut f = fs::OpenOptions::new()
             .write(true)
             .open(vault2.join("doc.md"))
@@ -2392,12 +2256,12 @@ mod tests {
         f.write_all(edited2).unwrap();
         let ts = [
             libc::timespec {
-                tv_sec: uploaded2_sig.mtime_ns / 1_000_000_000,
-                tv_nsec: uploaded2_sig.mtime_ns % 1_000_000_000,
+                tv_sec: (uploaded2_sig.mtime_ns / 1_000_000_000) as libc::time_t,
+                tv_nsec: (uploaded2_sig.mtime_ns % 1_000_000_000) as libc::c_long,
             },
             libc::timespec {
-                tv_sec: uploaded2_sig.mtime_ns / 1_000_000_000,
-                tv_nsec: uploaded2_sig.mtime_ns % 1_000_000_000,
+                tv_sec: (uploaded2_sig.mtime_ns / 1_000_000_000) as libc::time_t,
+                tv_nsec: (uploaded2_sig.mtime_ns % 1_000_000_000) as libc::c_long,
             },
         ];
         assert_eq!(unsafe { libc::futimens(f.as_raw_fd(), ts.as_ptr()) }, 0);
@@ -2414,12 +2278,12 @@ mod tests {
             &uploaded2_sig,
             &upload2_sha,
             &mut guard2,
+            true,
             LeasePolicy::Mandatory,
             FsError::Conflict("simulated error".into()),
         );
         drop(guard2);
 
-        // Editor's in-place edit MUST be swapped back to `doc.md`, and `orig2` archived in trash!
         assert_eq!(fs::read(vault2.join("doc.md")).unwrap(), edited2);
         let trashed: Vec<_> = fs::read_dir(&trash2)
             .unwrap()
@@ -2436,14 +2300,14 @@ mod tests {
         let trash = vault.join(".sync-trash");
         fs::create_dir_all(&vault).unwrap();
 
-        // 1. PUT create undo: editor modifies newly created file in-place (same size + mtime) -> NOT deleted!
         let (tmp_c, mut guard_c) = create_temp_file(&vault).unwrap();
         let created_bytes = b"created-111";
-        let edited_bytes = b"edited!-222"; // same 11 bytes
+        let edited_bytes = b"edited!-222";
         let created_sha = hex_encode(&sha256_bytes(created_bytes));
         std::fs::File::write_all(&mut tmp_c.try_into_std().unwrap(), created_bytes).unwrap();
         let (_, undo_c) =
-            commit_temp_file_create(&vault, &trash, "new.md", &mut guard_c, &created_sha).unwrap();
+            commit_temp_file_create(&vault, &trash, "new.md", &mut guard_c, &created_sha, true)
+                .unwrap();
 
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -2467,7 +2331,6 @@ mod tests {
         undo_c.rollback().unwrap();
         assert_eq!(fs::read(vault.join("new.md")).unwrap(), edited_bytes);
 
-        // 2. PUT overwrite undo: editor atomically saves new version -> NOT overwritten, old backup kept!
         let v1 = b"overwrite-v1";
         let v1_sha = hex_encode(&sha256_bytes(v1));
         fs::write(vault.join("ov.md"), v1).unwrap();
@@ -2487,6 +2350,7 @@ mod tests {
             &v2_sha,
             &v1_sig,
             &v1_sha,
+            true,
         )
         .unwrap();
 
@@ -2502,7 +2366,6 @@ mod tests {
         });
         assert!(trash_has_v1, "v1 backup must stay preserved in trash");
 
-        // 2b. PUT overwrite undo with in-place edit of same size + mtime (hits post-RENAME_EXCHANGE check).
         let iv1 = b"inplace-orig";
         let iv1_sha = hex_encode(&sha256_bytes(iv1));
         fs::write(vault.join("ovi.md"), iv1).unwrap();
@@ -2512,8 +2375,8 @@ mod tests {
             panic!("expected Present");
         };
         let (tmp_oi, mut guard_oi) = create_temp_file(&vault).unwrap();
-        let iv2 = b"upload-1111"; // 11 bytes
-        let iv3 = b"editor-2222"; // exact same 11 bytes
+        let iv2 = b"upload-1111";
+        let iv3 = b"editor-2222";
         let iv2_sha = hex_encode(&sha256_bytes(iv2));
         std::fs::File::write_all(&mut tmp_oi.try_into_std().unwrap(), iv2).unwrap();
         let (_, undo_oi) = commit_temp_file_replace(
@@ -2524,6 +2387,7 @@ mod tests {
             &iv2_sha,
             &iv1_sig,
             &iv1_sha,
+            true,
         )
         .unwrap();
 
@@ -2554,7 +2418,6 @@ mod tests {
         });
         assert!(trash_has_iv1, "iv1 backup must stay preserved in trash");
 
-        // 3. DELETE undo: editor recreates deleted file -> NOT overwritten, deleted backup kept in trash!
         let del_orig = b"deleted-original";
         let del_sha = hex_encode(&sha256_bytes(del_orig));
         fs::write(vault.join("del.md"), del_orig).unwrap();
@@ -2563,7 +2426,8 @@ mod tests {
         else {
             panic!("expected Present");
         };
-        let undo_d = delete_to_trash_checked(&vault, &trash, "del.md", &del_sig, &del_sha).unwrap();
+        let undo_d =
+            delete_to_trash_checked(&vault, &trash, "del.md", &del_sig, &del_sha, true).unwrap();
         assert!(!vault.join("del.md").exists());
 
         let editor_recreated = b"brand-new-file-from-editor";
@@ -2594,7 +2458,6 @@ mod tests {
         let vault_fd = open_dir_no_follow(&vault).unwrap();
         let leaf = to_cstr("note.md").unwrap();
 
-        // 1. Hash mismatch after staging restores the file back to `vault/note.md`.
         let stale_sha = hex_encode(&sha256_bytes(b"stale-hash"));
         let res = stage_verify_and_delete(
             vault_fd.as_raw_fd(),
@@ -2604,12 +2467,12 @@ mod tests {
             &leaf,
             "note.md",
             &stale_sha,
+            true,
             LeasePolicy::Mandatory,
         );
         assert!(matches!(res, Err(FsError::ConcurrentExternalChange)));
         assert_eq!(fs::read(vault.join("note.md")).unwrap(), content);
 
-        // 2. Archiving error after staging (trash is a regular file, not a directory) restores `vault/note.md`.
         let bad_trash = dir.0.join("trash_is_file");
         fs::write(&bad_trash, b"not-a-dir").unwrap();
         let res = stage_verify_and_delete(
@@ -2620,12 +2483,12 @@ mod tests {
             &leaf,
             "note.md",
             &sha,
+            true,
             LeasePolicy::Mandatory,
         );
         assert!(res.is_err());
         assert_eq!(fs::read(vault.join("note.md")).unwrap(), content);
 
-        // No leftover staged `.tmp` files remain.
         let leftover_tmp: Vec<_> = fs::read_dir(&vault)
             .unwrap()
             .flatten()
@@ -2634,6 +2497,7 @@ mod tests {
         assert!(leftover_tmp.is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn rollback_preserves_file_when_editor_holds_open_writable_fd() {
         let dir = LocalTmp::new("open-fd-write");
@@ -2641,20 +2505,19 @@ mod tests {
         let trash = vault.join(".sync-trash");
         fs::create_dir_all(&vault).unwrap();
 
-        // Editor holds an open writable fd to newly created file during PUT create rollback.
         let (tmp_c, mut guard_c) = create_temp_file(&vault).unwrap();
         let initial = b"initial-uploaded-bytes";
         let initial_sha = hex_encode(&sha256_bytes(initial));
         std::fs::File::write_all(&mut tmp_c.try_into_std().unwrap(), initial).unwrap();
         let (_, undo_c) =
-            commit_temp_file_create(&vault, &trash, "open.md", &mut guard_c, &initial_sha).unwrap();
+            commit_temp_file_create(&vault, &trash, "open.md", &mut guard_c, &initial_sha, true)
+                .unwrap();
 
         let mut editor_fd = fs::OpenOptions::new()
             .write(true)
             .open(vault.join("open.md"))
             .unwrap();
 
-        // Rollback detects the active writable fd via F_SETLEASE and refuses to unlink the file.
         undo_c.rollback().unwrap();
 
         let late_write = b"editor-wrote-through-open-fd";
@@ -2667,6 +2530,7 @@ mod tests {
         assert_eq!(fs::read(vault.join("open.md")).unwrap(), late_write);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn unavailable_lease_refuses_mutations_without_publishing_upload() {
         let dir = LocalTmp::new("lease-unavail");
@@ -2674,7 +2538,6 @@ mod tests {
         let trash = vault.join(".sync-trash");
         fs::create_dir_all(&vault).unwrap();
 
-        // 1. PUT create refuses before creating the working file when F_SETLEASE is unavailable.
         let (tmp_c, mut guard_c) = create_temp_file(&vault).unwrap();
         let create_bytes = b"must-not-be-created";
         let create_sha = hex_encode(&sha256_bytes(create_bytes));
@@ -2685,13 +2548,13 @@ mod tests {
             "fresh.md",
             &mut guard_c,
             &create_sha,
+            true,
             LeasePolicy::SimulateUnavailable,
         );
         assert!(matches!(res, Err(FsError::Io(_))));
         drop(guard_c);
         assert!(!vault.join("fresh.md").exists());
 
-        // 2. PUT replace refuses BEFORE RENAME_EXCHANGE; rejected upload is never published.
         let orig = b"existing-original-v1";
         let orig_sha = hex_encode(&sha256_bytes(orig));
         fs::write(vault.join("doc.md"), orig).unwrap();
@@ -2713,6 +2576,7 @@ mod tests {
             &rejected_sha,
             &orig_sig,
             &orig_sha,
+            true,
             LeasePolicy::SimulateUnavailable,
         );
         assert!(matches!(res, Err(FsError::Io(_))));
@@ -2720,20 +2584,19 @@ mod tests {
         assert_eq!(fs::read(vault.join("doc.md")).unwrap(), orig);
         assert!(!trash.exists());
 
-        // 3. DELETE refuses BEFORE detaching the working file when F_SETLEASE is unavailable.
         let res = delete_to_trash_checked_with_policy(
             &vault,
             &trash,
             "doc.md",
             &orig_sig,
             &orig_sha,
+            true,
             LeasePolicy::SimulateUnavailable,
         );
         assert!(matches!(res, Err(FsError::Io(_))));
         assert_eq!(fs::read(vault.join("doc.md")).unwrap(), orig);
         assert!(!trash.exists());
 
-        // Zero leftover `.tmp` files after all three pre-mutation refusals.
         let leftover_tmp: Vec<_> = fs::read_dir(&vault)
             .unwrap()
             .flatten()
@@ -2741,8 +2604,6 @@ mod tests {
             .collect();
         assert!(leftover_tmp.is_empty());
 
-        // 4. Defense-in-depth: even if F_SETLEASE fails AFTER RENAME_EXCHANGE, rollback keeps
-        // the original file at `doc.md` and NEVER swaps the rejected upload back onto `doc.md`.
         let vault_fd = open_dir_no_follow(&vault).unwrap();
         let leaf = to_cstr("doc.md").unwrap();
         let (tmp_d, mut guard_d) = create_temp_file(&vault).unwrap();
@@ -2757,6 +2618,7 @@ mod tests {
             &mut guard_d,
             &rejected_sha,
             &orig_sha,
+            true,
             LeasePolicy::SimulateUnavailable,
         );
         assert!(matches!(res, Err(FsError::Io(_))));
@@ -2767,7 +2629,6 @@ mod tests {
             "rejected upload must never remain published at working path"
         );
 
-        // 5. Defense-in-depth: DELETE failure after staging restores `doc.md` cleanly.
         let res = stage_verify_and_delete(
             vault_fd.as_raw_fd(),
             &vault,
@@ -2776,12 +2637,14 @@ mod tests {
             &leaf,
             "doc.md",
             &orig_sha,
+            true,
             LeasePolicy::SimulateUnavailable,
         );
         assert!(matches!(res, Err(FsError::Io(_))));
         assert_eq!(fs::read(vault.join("doc.md")).unwrap(), orig);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn cross_fs_move_preserves_source_on_open_fd_and_post_copy_writes() {
         let dir = LocalTmp::new("cross-fs-move");
@@ -2793,7 +2656,6 @@ mod tests {
         let src_fd = open_dir_no_follow(&src_dir).unwrap();
         let dst_fd = open_dir_no_follow(&dst_dir).unwrap();
 
-        // 1. External writer holds an open writable fd -> F_SETLEASE rejects move and preserves source.
         fs::write(src_dir.join("held.md"), b"before-write").unwrap();
         let mut editor_fd = fs::OpenOptions::new()
             .write(true)
@@ -2813,8 +2675,6 @@ mod tests {
             b"written-after-refused-move"
         );
 
-        // 2. When F_SETLEASE is unavailable (e.g. foreign UID / EACCES), both rollback unlink
-        // and cross-FS move MUST fail closed and preserve the file.
         let unavail_bytes = b"foreign-uid-file";
         let unavail_sha = hex_encode(&sha256_bytes(unavail_bytes));
         fs::write(src_dir.join("unavail.md"), unavail_bytes).unwrap();
@@ -2845,8 +2705,6 @@ mod tests {
         assert!(!dst_dir.join("unavail.md").exists());
         assert_eq!(fs::read(src_dir.join("unavail.md")).unwrap(), unavail_bytes);
 
-        // 3. Lease break via hardlink during transfer triggers SIGIO: server MUST stay alive,
-        // detect `!lease.is_intact()`, abort unlink, and release lease so the writer completes.
         let linked_path = src_dir.join("linked.md");
         let hardlink_path = src_dir.join("linked_alias.md");
         fs::write(&linked_path, b"before-lease-break").unwrap();
@@ -2863,7 +2721,6 @@ mod tests {
             &c_linked,
             LeasePolicy::Mandatory,
             || {
-                // Opening a hardlink for write while F_RDLCK is held triggers SIGIO + lease break.
                 let handle = std::thread::spawn(move || {
                     let mut f = fs::OpenOptions::new()
                         .write(true)
@@ -2874,7 +2731,6 @@ mod tests {
                     f.write_all(b"written-after-sigio-lease-break").unwrap();
                     f.sync_data().unwrap();
                 });
-                // Give the kernel time to send SIGIO and mark our lease broken.
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 writer_handle = Some(handle);
             },
@@ -2888,7 +2744,6 @@ mod tests {
             b"written-after-sigio-lease-break"
         );
 
-        // 4. Stable file with no active writer copies cleanly and unlinks source.
         fs::write(src_dir.join("clean.md"), b"clean-stable").unwrap();
         let c_clean = to_cstr("clean.md").unwrap();
         move_across_fs_checked(src_fd.as_raw_fd(), &c_clean, dst_fd.as_raw_fd(), &c_clean).unwrap();
@@ -2896,9 +2751,9 @@ mod tests {
         assert_eq!(fs::read(dst_dir.join("clean.md")).unwrap(), b"clean-stable");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn real_exdev_archive_preserves_open_fd_writer_across_mounts() {
-        // Exercise genuine kernel EXDEV when `/tmp` and `/dev/shm` reside on distinct filesystems.
         let Ok(tmp_meta) = fs::metadata("/tmp") else {
             return;
         };
@@ -2928,7 +2783,6 @@ mod tests {
         let trash = fs::canonicalize(&trash_root).unwrap();
         let vault_fd = open_dir_no_follow(&vault).unwrap();
 
-        // 1. Real EXDEV archive succeeds on a stable file.
         fs::write(vault.join("ok.tmp"), b"cross-fs-archived").unwrap();
         let c_ok = to_cstr("ok.tmp").unwrap();
         let backup =
@@ -2940,7 +2794,6 @@ mod tests {
             b"cross-fs-archived"
         );
 
-        // 2. Real EXDEV archive refuses to unlink a file with an open writable fd and cleans snapshot.
         fs::write(vault.join("busy.tmp"), b"initial").unwrap();
         let mut open_writer = fs::OpenOptions::new()
             .write(true)
@@ -2965,7 +2818,6 @@ mod tests {
             b"saved-via-open-fd-exdev"
         );
 
-        // Only the 1st snapshot should exist in `trash`; the failed 2nd snapshot was cleaned up.
         assert_eq!(fs::read_dir(&trash).unwrap().count(), 1);
     }
 }

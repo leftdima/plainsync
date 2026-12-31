@@ -12,6 +12,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::api::AppState;
+use crate::paths::IgnoreRules;
 use crate::scanner::{reconcile_watcher_batch, scan_vault};
 use crate::storage::cleanup_expired_trash;
 
@@ -52,7 +53,7 @@ impl BackgroundHandle {
             cancel_flag.clone(),
         ));
 
-        if state.config().trash_ttl_days > 0 {
+        if state.config().vaults.values().any(|v| v.trash_ttl_days > 0) {
             tasks.push(spawn_trash_cleaner(state, shutdown_rx));
         }
 
@@ -83,6 +84,7 @@ impl BackgroundHandle {
 pub fn is_inotify_limit_error(err: &notify::Error) -> bool {
     match &err.kind {
         notify::ErrorKind::MaxFilesWatch => true,
+        #[cfg(unix)]
         notify::ErrorKind::Io(io_err) => matches!(
             io_err.raw_os_error(),
             Some(libc::ENOSPC) | Some(libc::EMFILE) | Some(libc::ENFILE)
@@ -127,16 +129,15 @@ fn spawn_disk_watcher(
     let overflow_rescan = Arc::new(AtomicBool::new(false));
     let overflow_notify = Arc::new(Notify::new());
 
-    let mut vault_roots: Vec<(String, PathBuf)> = state
+    let mut vault_roots: Vec<(String, PathBuf, IgnoreRules)> = state
         .config()
         .vaults
         .values()
-        .map(|v| (v.id.clone(), v.root.clone()))
+        .map(|v| (v.id.clone(), v.root.clone(), v.ignore.clone()))
         .collect();
     vault_roots.sort_by(|a, b| a.0.cmp(&b.0));
 
     let roots_for_cb = vault_roots.clone();
-    let ignore_for_cb = state.config().ignore.clone();
     let overflow_for_cb = overflow_rescan.clone();
     let notify_for_cb = overflow_notify.clone();
 
@@ -155,13 +156,15 @@ fn spawn_disk_watcher(
                     return;
                 }
                 for abs_path in event.paths {
-                    let Some((vault_id, rel_path)) = roots_for_cb.iter().find_map(|(id, root)| {
-                        to_vault_rel_path(root, &abs_path).map(|rel| (id.clone(), rel))
-                    }) else {
+                    let Some((vault_id, rel_path, ignore)) =
+                        roots_for_cb.iter().find_map(|(id, root, ignore)| {
+                            to_vault_rel_path(root, &abs_path).map(|rel| (id.clone(), rel, ignore))
+                        })
+                    else {
                         continue;
                     };
                     let nfc: String = rel_path.nfc().collect();
-                    if ignore_for_cb.is_ignored(&nfc) {
+                    if ignore.is_ignored(&nfc) {
                         continue;
                     }
                     match tx.try_send(WatchSignal::Path { vault_id, rel_path }) {
@@ -189,7 +192,7 @@ fn spawn_disk_watcher(
         }
     };
 
-    for (vault_id, root) in &vault_roots {
+    for (vault_id, root, _) in &vault_roots {
         match watcher.watch(root, RecursiveMode::Recursive) {
             Ok(()) => {
                 tracing::info!(
@@ -447,11 +450,14 @@ fn spawn_trash_cleaner(
                     }
                 }
                 _ = ticker.tick() => {
-                    let ttl_days = state.config().trash_ttl_days;
                     let vaults: Vec<_> = state.config().vaults.values().cloned().collect();
                     for vault in vaults {
                         if *shutdown_rx.borrow() {
                             break;
+                        }
+                        let ttl_days = vault.trash_ttl_days;
+                        if ttl_days == 0 {
+                            continue;
                         }
                         let vid = vault.id.clone();
                         let root = vault.root;
@@ -489,14 +495,17 @@ mod tests {
         assert!(is_inotify_limit_error(&notify::Error::new(
             notify::ErrorKind::MaxFilesWatch
         )));
-        assert!(is_inotify_limit_error(&notify::Error::io(
-            std::io::Error::from_raw_os_error(libc::ENOSPC)
-        )));
-        assert!(is_inotify_limit_error(&notify::Error::io(
-            std::io::Error::from_raw_os_error(libc::EMFILE)
-        )));
-        assert!(!is_inotify_limit_error(&notify::Error::io(
-            std::io::Error::from_raw_os_error(libc::ENOENT)
-        )));
+        #[cfg(unix)]
+        {
+            assert!(is_inotify_limit_error(&notify::Error::io(
+                std::io::Error::from_raw_os_error(libc::ENOSPC)
+            )));
+            assert!(is_inotify_limit_error(&notify::Error::io(
+                std::io::Error::from_raw_os_error(libc::EMFILE)
+            )));
+            assert!(!is_inotify_limit_error(&notify::Error::io(
+                std::io::Error::from_raw_os_error(libc::ENOENT)
+            )));
+        }
     }
 }

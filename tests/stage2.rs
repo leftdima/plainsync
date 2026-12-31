@@ -1,11 +1,10 @@
 use std::fs;
 use std::io::Write;
 use std::net::TcpListener;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
@@ -201,18 +200,8 @@ fn pct_encode(s: &str) -> String {
 
 fn set_mtime_secs(path: &Path, secs: i64) {
     let f = fs::OpenOptions::new().write(true).open(path).unwrap();
-    let ts = [
-        libc::timespec {
-            tv_sec: secs,
-            tv_nsec: 0,
-        },
-        libc::timespec {
-            tv_sec: secs,
-            tv_nsec: 0,
-        },
-    ];
-    let rc = unsafe { libc::futimens(f.as_raw_fd(), ts.as_ptr()) };
-    assert_eq!(rc, 0, "futimens failed for {}", path.display());
+    f.set_modified(UNIX_EPOCH + Duration::from_secs(secs as u64))
+        .unwrap();
 }
 
 #[tokio::test]
@@ -275,6 +264,7 @@ async fn initial_scan_skips_unchanged_handles_clock_skew_and_touch() {
     assert_eq!(updated_by, "disk");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn scan_filters_ignored_symlinks_invalid_conflicts_and_oversized_without_failing() {
     let env = Stage2Env::new(64, 60, 100, 30, 20);
@@ -651,6 +641,7 @@ fn config_validates_stage2_parameters() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn cli_serve_initial_index_healthcheck_and_graceful_shutdown() {
     let dir = TempDir::new("serve-s2");

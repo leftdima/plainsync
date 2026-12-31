@@ -1,12 +1,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use unicode_normalization::UnicodeNormalization;
 
 use crate::api::AppState;
-use crate::config::Config;
+use crate::config::{Config, VaultConfig};
 use crate::db::{ConflictKind, WriteTx};
 use crate::paths::{IgnoreRules, PathError, ValidatedPath, validate_and_normalize};
 use crate::storage::{
@@ -58,19 +57,20 @@ pub fn is_mass_delete_triggered(
 // HTTP and the watcher can observe missing files before the next full scan.
 pub(crate) fn block_unconfirmed_deletes(
     tx: &WriteTx<'_>,
-    vault_id: &str,
-    root: &Path,
+    vault: &VaultConfig,
     config: &Config,
 ) -> Result<bool, String> {
+    let vault_id = vault.id.as_str();
+    let root = vault.root.as_path();
     let live = tx.list_live_paths(vault_id)?;
     let mut live_count = 0;
     let mut missing = Vec::new();
     let mut has_indexable_file = false;
-    for path in live.into_iter().filter(|p| !config.ignore.is_ignored(p)) {
+    for path in live.into_iter().filter(|p| !vault.ignore.is_ignored(p)) {
         live_count += 1;
         match stat_rel_path_no_follow(root, &path) {
             Ok(Some(DiskNodeKind::File(meta))) => {
-                has_indexable_file |= meta.size <= config.max_file_size_bytes;
+                has_indexable_file |= meta.size <= vault.max_file_size_bytes;
             }
             Ok(_) => missing.push(path),
             Err(error) => {
@@ -91,14 +91,14 @@ pub(crate) fn block_unconfirmed_deletes(
     );
     let empty_root = !mass_delete
         && !has_indexable_file
-        && !walk_dir_no_follow(root, None, &config.ignore)
+        && !walk_dir_no_follow(root, None, &vault.ignore)
             .map_err(|error| format!("failed to check vault root for mass deletion: {error:?}"))?
             .files
             .iter()
             .any(|file| {
-                file.size <= config.max_file_size_bytes
+                file.size <= vault.max_file_size_bytes
                     && matches!(
-                        validate_disk_path(&file.rel_path, &config.ignore),
+                        validate_disk_path(&file.rel_path, &vault.ignore),
                         Ok(Some(_))
                     )
             });
@@ -153,8 +153,8 @@ pub async fn scan_vault(
         .get(vault_id)
         .ok_or_else(|| format!("unknown vault {vault_id:?}"))?
         .clone();
-    let max_bytes = state.config().max_file_size_bytes;
-    let ignore = state.config().ignore.clone();
+    let max_bytes = vault.max_file_size_bytes;
+    let ignore = vault.ignore.clone();
     let min_files = state.config().mass_delete_min_files;
     let threshold_percent = state.config().mass_delete_threshold_percent;
 
@@ -344,7 +344,7 @@ pub async fn scan_vault(
                     if is_cancelled(cancel) {
                         return Ok(stats);
                     }
-                    if tombstone_missing_path(state, vault_id, &vault.root, &path, true).await? {
+                    if tombstone_missing_path(state, &vault, &path, true).await? {
                         stats.deleted += 1;
                     }
                 }
@@ -400,9 +400,7 @@ pub async fn scan_vault(
                         if is_cancelled(cancel) {
                             return Ok(stats);
                         }
-                        if tombstone_missing_path(state, vault_id, &vault.root, &path, false)
-                            .await?
-                        {
+                        if tombstone_missing_path(state, &vault, &path, false).await? {
                             stats.deleted += 1;
                         }
                     }
@@ -446,15 +444,8 @@ pub async fn scan_vault(
         }
 
         let vp_for_dirs = vp.clone();
-        let outcome = reconcile_disk_file(
-            state,
-            vault_id,
-            &vault.root,
-            vp,
-            false,
-            !stats.mass_delete_blocked,
-        )
-        .await?;
+        let outcome =
+            reconcile_disk_file(state, &vault, vp, false, !stats.mass_delete_blocked).await?;
         if !matches!(
             outcome,
             FileSyncOutcome::SkippedInvalidOrConflict | FileSyncOutcome::Missing
@@ -496,7 +487,7 @@ pub async fn reconcile_watcher_batch(
         Some(v) => v.clone(),
         None => return Ok(()),
     };
-    let ignore = state.config().ignore.clone();
+    let ignore = vault.ignore.clone();
     raw_paths.sort();
     raw_paths.dedup();
 
@@ -631,13 +622,12 @@ pub async fn reconcile_watcher_batch(
     let mut mass_delete_blocked = false;
     if !delete_candidates.is_empty() {
         let db = state.db().clone();
-        let vid = vault_id.to_string();
-        let root = vault.root.clone();
+        let vault_for_check = vault.clone();
         let state_for_check = state.clone();
         mass_delete_blocked = tokio::task::spawn_blocking(move || {
             db.with_immediate_tx(|tx| -> Result<bool, String> {
                 let blocked =
-                    block_unconfirmed_deletes(&tx, &vid, &root, state_for_check.config())?;
+                    block_unconfirmed_deletes(&tx, &vault_for_check, state_for_check.config())?;
                 if blocked {
                     tx.commit()?;
                 }
@@ -648,7 +638,7 @@ pub async fn reconcile_watcher_batch(
         .map_err(|e| format!("join error: {e}"))??;
         if !mass_delete_blocked {
             for path in delete_candidates {
-                let _ = tombstone_missing_path(state, vault_id, &vault.root, &path, false).await?;
+                let _ = tombstone_missing_path(state, &vault, &path, false).await?;
             }
         }
     }
@@ -668,15 +658,7 @@ pub async fn reconcile_watcher_batch(
             Ok(Some(vp)) => {
                 // force_hash = true guarantees real SHA-256 comparison for echo-loop suppression
                 // and catches same-size/same-mtime in-place edits.
-                let _ = reconcile_disk_file(
-                    state,
-                    vault_id,
-                    &vault.root,
-                    vp,
-                    true,
-                    !mass_delete_blocked,
-                )
-                .await?;
+                let _ = reconcile_disk_file(state, &vault, vp, true, !mass_delete_blocked).await?;
             }
         }
     }
@@ -688,12 +670,11 @@ pub async fn reconcile_watcher_batch(
 /// longer a regular file on disk (safe against concurrent cross-process HTTP `PUT`).
 async fn tombstone_missing_path(
     state: &Arc<AppState>,
-    vault_id: &str,
-    vault_root: &Path,
+    vault: &VaultConfig,
     path: &str,
     allow_blocked: bool,
 ) -> Result<bool, String> {
-    if state.config().ignore.is_ignored(path) {
+    if vault.ignore.is_ignored(path) {
         return Ok(false);
     }
     let vp = ValidatedPath {
@@ -706,10 +687,10 @@ async fn tombstone_missing_path(
         .acquire_owned()
         .await
         .map_err(|_| "I/O semaphore closed".to_string())?;
-    let lock = state.path_locks().lock(vault_id, &vp).await;
+    let lock = state.path_locks().lock(&vault.id, &vp).await;
     let db = state.db().clone();
-    let root = vault_root.to_path_buf();
-    let vid = vault_id.to_string();
+    let root = vault.root.clone();
+    let vid = vault.id.clone();
 
     tokio::task::spawn_blocking(move || -> Result<bool, String> {
         let _permit = permit;
@@ -757,8 +738,7 @@ async fn tombstone_missing_path(
 /// across concurrent server `PUT` and CLI `rescan` processes.
 async fn reconcile_disk_file(
     state: &Arc<AppState>,
-    vault_id: &str,
-    vault_root: &Path,
+    vault: &VaultConfig,
     vp: ValidatedPath,
     force_hash: bool,
     allow_tombstone_stale_conflict: bool,
@@ -769,13 +749,14 @@ async fn reconcile_disk_file(
         .acquire_owned()
         .await
         .map_err(|_| "I/O semaphore closed".to_string())?;
-    let lock = state.path_locks().lock(vault_id, &vp).await;
+    let lock = state.path_locks().lock(&vault.id, &vp).await;
 
     let db = state.db().clone();
-    let root = vault_root.to_path_buf();
-    let vid = vault_id.to_string();
-    let max_bytes = state.config().max_file_size_bytes;
-    let ignore = state.config().ignore.clone();
+    let vault = vault.clone();
+    let root = vault.root.clone();
+    let vid = vault.id.clone();
+    let max_bytes = vault.max_file_size_bytes;
+    let ignore = vault.ignore.clone();
     let state = state.clone();
 
     tokio::task::spawn_blocking(move || -> Result<FileSyncOutcome, String> {
@@ -953,7 +934,7 @@ async fn reconcile_disk_file(
                 }
 
                 if !stale_conflicts.is_empty() {
-                    if block_unconfirmed_deletes(&tx, &vid, &root, state.config())? {
+                    if block_unconfirmed_deletes(&tx, &vault, state.config())? {
                         tx.commit()?;
                         return Ok(TxStep::Done(FileSyncOutcome::SkippedInvalidOrConflict));
                     }
