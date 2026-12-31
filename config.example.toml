@@ -28,8 +28,9 @@ mass_delete_threshold_percent = 30
 mass_delete_min_files = 20
 
 # Additional global ignore patterns (merged with built-in rules:
-# .obsidian/, .git/, .trash/, .sync-trash/, .DS_Store, Thumbs.db, .nomedia,
-# *.icloud, *.swp, *.tmp, *~, .#*).
+# .obsidian/, .git/, .trash/, .sync-trash/, .DS_Store, Thumbs.db, desktop.ini,
+# .nomedia, .Spotlight-V100/, .Trashes/, .fseventsd/, .stfolder, .stversions/,
+# ._* , ~$*, *.icloud, *.swp, *.tmp, *.crdownload, *.part, *~, .#*).
 ignore = [
   "*.bak",
   "local-only/",

@@ -80,6 +80,12 @@ Add a **WAF Custom Rule** in Cloudflare:
 | `MALLOC_ARENA_MAX` | `2` | Limits glibc malloc arenas to keep RSS low. |
 | `RUST_LOG` | `plainsync=info` | Tracing log filter. |
 
+## Plugin compatibility & other sync tools
+
+- **Disable other sync engines on the same vault:** do not run Self-hosted LiveSync, Remotely Save, Obsidian Sync, Syncthing, iCloud Drive, OneDrive, Dropbox, Google Drive, or automatic `Obsidian Git` sync alongside PlainSync. Running two sync engines on the same folder causes duplicate conflict copies or unintended deletions. (Server-side Git backups are safe because `.git/` is ignored.)
+- **Built-in ignores:** `.obsidian/`, `.git/`, `.trash/`, `.sync-trash/`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `.nomedia`, `.Spotlight-V100/`, `.Trashes/`, `.fseventsd/`, `.stfolder`, `.stversions/`, `._*`, `~$*`, `*.icloud`, `*.swp`, `*.tmp`, `*.crdownload`, `*.part`, `*~`, `.#*`.
+- **Compatible Obsidian plugins:** Excalidraw, Canvas, Bases, Dataview, Templater, Kanban, Tasks, Omnisearch, Make.md, Copilot work out of the box. For plugins that store local vector/index caches in the vault root outside `.obsidian/` (such as **Smart Connections**), add their folder (e.g. `.smart-env/`) to `ignore` in `config.toml` and the plugin's Ignore patterns.
+
 ## Version compatibility
 
 PlainSync checks `protocol_version` on `/api/v1/info`. Releases sharing the same protocol version are backwards-compatible—you do **not** need to update the server and Obsidian plugin at the same time unless noted below.

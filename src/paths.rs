@@ -18,7 +18,13 @@ const BUILTIN_IGNORED_SEGMENTS_CI: &[&str] = &[
     ".sync-trash",
     ".ds_store",
     "thumbs.db",
+    "desktop.ini",
     ".nomedia",
+    ".spotlight-v100",
+    ".trashes",
+    ".fseventsd",
+    ".stfolder",
+    ".stversions",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,8 +143,12 @@ impl IgnoreRules {
             if seg.ends_with(".icloud")
                 || seg.ends_with(".swp")
                 || seg.ends_with(".tmp")
+                || seg.ends_with(".crdownload")
+                || seg.ends_with(".part")
                 || seg.ends_with('~')
                 || seg.starts_with(".#")
+                || seg.starts_with("._")
+                || seg.starts_with("~$")
             {
                 return true;
             }
@@ -472,8 +482,18 @@ mod tests {
             ".sync-trash/123/a.md",
             ".DS_Store",
             "dir/Thumbs.db",
+            "dir/desktop.ini",
             "dir/.nomedia",
             ".NOMEDIA",
+            ".Spotlight-V100/Store-V2/index",
+            ".Trashes/501/old.md",
+            ".fseventsd/fseventsd-uuid",
+            ".stfolder",
+            ".stversions/note~20260101.md",
+            "._note.md",
+            "docs/~$budget.xlsx",
+            "downloads/archive.zip.crdownload",
+            "downloads/file.pdf.part",
             "photo.icloud",
             ".note.md.swp",
             "file.tmp",
@@ -499,6 +519,10 @@ mod tests {
         }
 
         for allowed in [
+            ".gitignore",
+            ".space/def.json",
+            "Drawings/sketch.excalidraw.md",
+            "board.canvas",
             "a/b/c.md",
             "other/a/draft-1.md",
             "single/x/y/only.md",
