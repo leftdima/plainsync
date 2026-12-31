@@ -1,0 +1,11 @@
+target/
+tests/
+*.db
+*.db-wal
+*.db-shm
+config.toml
+docker-compose.yml
+.git/
+.github/
+README.md
+LICENSE

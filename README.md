@@ -1,0 +1,93 @@
+# PlainSync Server
+
+Lightweight self-hosted sync server for Obsidian vaults stored directly as plain files on disk.
+
+- **Direct folder truth:** notes and attachments stay ordinary files on disk so scripts, editors, and backups work directly on the vault folder.
+- **Short REST API (`/api/v1/`):** built for mobile sleep/wake reliability and Cloudflare Tunnel's 100-second timeout.
+- **Compact multi-arch Docker image:** `linux/amd64` and `linux/arm64` (4K and 16K memory page compatible, e.g. Raspberry Pi 4/5 and Asahi Linux), distroless runtime, bundled SQLite WAL.
+
+## Quick start (2 minutes)
+
+1. Copy the example config and compose files:
+   ```bash
+   cp config.example.toml config.toml
+   cp docker-compose.example.yml docker-compose.yml
+   mkdir -p data
+   ```
+
+2. Edit `config.toml`:
+   - Set `listen_addr = "0.0.0.0:8787"` and `db_path = "/data/plainsync.db"`.
+   - Point `[[vaults]]` `path` to `/vaults/main`.
+
+3. Edit `docker-compose.yml`:
+   - Set `image:` to your GHCR image (or uncomment `build:` to build locally).
+   - Set `user: "<uid>:<gid>"` to the owner of your vault folder (`id -u`:`id -g`) and make sure `./data` is writable by that UID:GID.
+   - Update `/path/to/your/vault:/vaults/main`.
+
+4. Start the server and wait for its healthcheck:
+   ```bash
+   docker compose up -d --wait
+   ```
+
+5. Register a device and copy the printed import URI into the Obsidian plugin:
+   ```bash
+   docker compose exec -T plainsync /usr/local/bin/plainsync token new \
+     --vault main \
+     --device my-laptop \
+     --server-url https://sync.example.com \
+     --local-url http://192.168.1.10:8787
+   ```
+
+## Security model
+
+- **Encryption in transit:** PlainSync serves plain HTTP on localhost/LAN; expose it over **HTTPS** using a reverse proxy (Caddy, Nginx, Traefik) or Cloudflare Tunnel.
+- **Plain files on disk (no E2EE):** vaults are intentionally stored unencrypted on disk without end-to-end encryption so local tools and agents can read and edit `.md` files directly. Run PlainSync only on a server, Raspberry Pi, or NAS that you control and trust.
+- **Device authentication:** PlainSync stores only SHA-256 hashes of device tokens in SQLite. Tokens are verified in constant time with rate limiting on `401` responses, and each token is scoped to one `vault_id`.
+- **Trash & safety fuses:** overwritten and deleted files are saved to `.sync-trash/` (cleaned up by `trash_ttl_days`). Empty-root and mass-delete fuses block accidental bulk tombstones; confirm intentional bulk deletions with:
+  ```bash
+  docker compose exec plainsync /usr/local/bin/plainsync rescan --vault main --allow-mass-delete
+  ```
+
+## Add or revoke device tokens on a running server
+
+`token new` saves the device in SQLite and updates the running server's device list. It prints the import URI after verifying the token over the container's local HTTP interface. Run the command inside the standard Docker container, where PlainSync is PID 1. Use `--config` if the running server was started with a custom config path. Include `plainsync.db` in backups to retain registered devices.
+
+To revoke a device token, run:
+```bash
+docker compose exec -T plainsync /usr/local/bin/plainsync token revoke --vault main --device my-laptop
+```
+
+To replace a token, revoke it first, then run `token new` again. Updating the device list leaves active transfers running. Server settings in TOML take effect on restart.
+
+## Storage warning: do NOT put SQLite on NFS/SMB
+
+Mount `/data` (`db_path`) strictly on a **local filesystem** (ext4, xfs, apfs, btrfs, local Docker volume). Do **not** place the SQLite WAL database on NFS, SMB/CIFS, sshfs, or other network filesystems—network file locking breaks WAL consistency and can corrupt metadata.
+
+## Cloudflare Tunnel / WAF note
+
+If you route PlainSync through Cloudflare Tunnel or Cloudflare Proxy, Managed WAF / OWASP rules can falsely trigger `403 Forbidden` on Markdown notes containing code snippets, SQL, HTML, or special characters in `?path=`.
+
+Add a **WAF Custom Rule** in Cloudflare:
+- **When:** `Hostname equals sync.example.com` and `URI Path starts with /api/v1/`
+- **Then:** **Skip** → *All managed rulesets* (and *Super Bot Fight Mode* if enabled).
+
+## Runtime tuning
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `PLAINSYNC_CONFIG` | `/config/config.toml` | Path to TOML config file (overridden by `--config`). |
+| `TOKIO_WORKER_THREADS` | `2` | Tokio async worker threads (must be `>= 1`). |
+| `MALLOC_ARENA_MAX` | `2` | Limits glibc malloc arenas to keep RSS low. |
+| `RUST_LOG` | `plainsync=info` | Tracing log filter. |
+
+## Version compatibility
+
+PlainSync checks `protocol_version` on `/api/v1/info`. Releases sharing the same protocol version are backwards-compatible—you do **not** need to update the server and Obsidian plugin at the same time unless noted below.
+
+| Server (`plainsync`) | Plugin (`plainsync-obsidian`) | Protocol | Notes |
+| --- | --- | --- | --- |
+| `0.1.x` | `0.1.x` – `0.2.x` | `v1` (`/api/v1/`) | Compatible in both directions. Plugin `0.2.1+` and latest server recommended for built-in Android `.nomedia` ignore, mobile status/progress UI, and faster incremental sync. |
+
+## License
+
+MIT — see [LICENSE](LICENSE).

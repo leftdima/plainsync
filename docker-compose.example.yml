@@ -1,0 +1,50 @@
+# PlainSync Docker Compose example.
+#
+# Quick start:
+#   1. Copy config.example.toml -> config.toml and set:
+#        listen_addr = "0.0.0.0:8787"
+#        db_path = "/data/plainsync.db"
+#        [[vaults]] path = "/vaults/main"
+#   2. Set `user:` below to the host UID:GID owning the vault folder (`id -u`:`id -g`)
+#      and ensure ./data is writable by that UID:GID.
+#   3. Start: `docker compose up -d --wait`
+#   4. Register a device and import the printed URI in the Obsidian plugin:
+#        docker compose exec -T plainsync /usr/local/bin/plainsync token new --vault main --device my-laptop --server-url https://sync.example.com
+#   5. If mass-delete fuse triggers after an intentional bulk deletion:
+#        docker compose exec plainsync /usr/local/bin/plainsync rescan --vault main --allow-mass-delete
+
+services:
+  plainsync:
+    # Prebuilt multi-arch image from GHCR.
+    image: ghcr.io/leftdima/plainsync:latest
+    # To build locally instead of pulling from GHCR, uncomment `build:` and set `image: plainsync:local`.
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    container_name: plainsync
+    # Run as the host owner of the vault directory so synced files are never owned by root.
+    user: "1000:1000"
+    restart: unless-stopped
+    stop_grace_period: 15s
+    environment:
+      PLAINSYNC_CONFIG: /config/config.toml
+      MALLOC_ARENA_MAX: "2"
+      TOKIO_WORKER_THREADS: "2"
+      RUST_LOG: plainsync=info
+    ports:
+      # Bind to localhost when fronting with Cloudflare Tunnel or a reverse proxy.
+      - "127.0.0.1:8787:8787"
+    volumes:
+      # Read-only server config.
+      - ./config.toml:/config/config.toml:ro
+      # Direct bind-mount of the Obsidian vault directory on the host.
+      - /path/to/your/vault:/vaults/main
+      # Separate LOCAL directory or volume for SQLite WAL metadata.
+      # IMPORTANT: Keep /data on a local filesystem only — NEVER put SQLite on NFS, SMB/CIFS, or other network filesystems.
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/plainsync", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
