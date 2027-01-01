@@ -2,6 +2,10 @@
 
 All notable changes to PlainSync Server are documented here in plain language.
 
+## v0.4.1 — 2027-01-01
+
+- Added prebuilt Windows x86_64 executable (`plainsync-windows-x86_64.exe`) to GitHub Releases alongside Linux binaries and `SHA256SUMS`.
+
 ## v0.4.0 — 2026-12-31
 
 - Create a server configuration and add or list vaults from the command line.

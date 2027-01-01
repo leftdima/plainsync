@@ -48,6 +48,28 @@ RUN set -eu; \
         echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1; \
     fi
 
+FROM --platform=$BUILDPLATFORM rust:1-slim-bookworm AS windows-builder
+
+WORKDIR /src
+
+RUN set -eu; \
+    apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-win32 && rm -rf /var/lib/apt/lists/*; \
+    rustup target add x86_64-pc-windows-gnu
+
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+
+RUN set -eu; \
+    mkdir -p /out; \
+    export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc-win32; \
+    export AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar; \
+    export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc-win32; \
+    cargo build --release --locked --target x86_64-pc-windows-gnu -j 2; \
+    cp target/x86_64-pc-windows-gnu/release/plainsync.exe /out/plainsync-windows-x86_64.exe
+
+FROM scratch AS windows-artifact
+COPY --from=windows-builder /out/plainsync-windows-x86_64.exe /plainsync-windows-x86_64.exe
+
 FROM gcr.io/distroless/cc-debian12 AS runtime
 
 COPY --from=builder /out/plainsync /usr/local/bin/plainsync
