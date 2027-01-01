@@ -2,6 +2,14 @@
 
 All notable changes to PlainSync Server are documented here in plain language.
 
+## v0.6.0 — 2027-01-01
+
+- Double-click the Windows executable or run PlainSync without arguments to create a configuration and open the local administration page.
+- Start PlainSync in the background at Windows sign-in. Enable or disable startup from the administration page or command line.
+- Set a vault’s file size limit from the administration page and apply it with **Save and restart**.
+- Opening PlainSync twice with the same database takes you to the running server when its administration page is enabled.
+- Windows paths are easier to read in the administration page, and large files only generate one warning per path each time PlainSync runs.
+
 ## v0.4.2 — 2027-01-01
 
 - Fixed a startup crash (`0xC0000005`) in the Windows x86_64 executable by building it with `llvm-mingw` (`x86_64-pc-windows-gnullvm` / UCRT) instead of legacy MinGW/GNU `ld`.

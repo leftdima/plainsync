@@ -33,6 +33,99 @@ fn success(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+#[test]
+fn second_serve_exits_successfully_without_opening_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    success(cli(dir.path(), &["init"]).output().unwrap());
+    let lock = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(dir.path().join("plainsync.db.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let output = success(cli(dir.path(), &["serve"]).output().unwrap());
+    assert!(output.contains("PlainSync is already running"));
+    assert!(!dir.path().join("plainsync.db").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_a_vault_restarts_the_running_server_in_place() {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn request(addr: SocketAddr, path: &str, body: &str) -> std::io::Result<String> {
+        let mut conn = TcpStream::connect(addr)?;
+        conn.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let method = if body.is_empty() { "GET" } else { "POST" };
+        write!(
+            conn,
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        )?;
+        let mut response = String::new();
+        conn.read_to_string(&mut response)?;
+        Ok(response)
+    }
+
+    fn wait_for_vaults(addr: SocketAddr, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(response) = request(addr, "/api/status", "")
+                && let Some((_, body)) = response.split_once("\r\n\r\n")
+                && let Ok(status) = serde_json::from_str::<Value>(body)
+                && status["vaults"]
+                    .as_array()
+                    .is_some_and(|vaults| vaults.len() == count)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "server did not show {count} vaults"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
+    let admin = reserved.local_addr().unwrap();
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        format!("listen_addr = '127.0.0.1:0'\nweb_ui_addr = '{admin}'\ndb_path = 'state/db'\n"),
+    )
+    .unwrap();
+    let vault = dir.path().join("notes");
+    fs::create_dir(&vault).unwrap();
+    fs::write(vault.join("note.md"), "hello").unwrap();
+    drop(reserved);
+
+    let mut server = Server(cli(dir.path(), &["serve"]).spawn().unwrap());
+    wait_for_vaults(admin, 0);
+    let response = request(
+        admin,
+        "/api/vaults",
+        &json!({"id": "notes", "path": vault}).to_string(),
+    )
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    wait_for_vaults(admin, 1);
+    assert!(server.0.try_wait().unwrap().is_none());
+    assert!(dir.path().join("state/db.lock").is_file());
+}
+
 fn parse_import(uri: &str) -> ImportPayload {
     let payload = URL_SAFE_NO_PAD
         .decode(uri.strip_prefix("plainsync://import#").unwrap())
@@ -260,7 +353,13 @@ async fn web_ui_registers_and_revokes_devices_and_saves_vaults() {
     let db = Arc::new(Database::open(&config.db_path).unwrap());
     db.ensure_vault("main").unwrap();
     let state = Arc::new(AppState::new(config, db).unwrap());
-    let app = plainsync::web_ui::router(state.clone(), path.clone());
+    let (restart_tx, restart_rx) = tokio::sync::watch::channel(false);
+    let app = plainsync::web_ui::router(
+        state.clone(),
+        path.clone(),
+        Some(dir.to_path_buf()),
+        restart_tx,
+    );
     let sync_api = plainsync::api::router(state);
     let local = "127.0.0.1:8788";
     let origin = Some(("origin", "http://127.0.0.1:8788"));
@@ -292,12 +391,25 @@ async fn web_ui_registers_and_revokes_devices_and_saves_vaults() {
             StatusCode::FORBIDDEN,
         );
     }
+    assert_eq!(
+        web_request(
+            &app,
+            "/api/autostart",
+            local,
+            Some(("origin", "http://evil.example")),
+            Some(&json!({"enabled": true})),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
     let (code, body) = web_request(&app, "/api/status", local, None, None).await;
     assert_eq!(code, StatusCode::OK);
     let info: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(info["vaults"][0]["live_files"], 0);
     assert_eq!(info["vaults"][0]["seq"], 0);
     assert_eq!(info["vaults"][0]["devices"], json!([]));
+    assert_eq!(info["vault_directory"], json!(dir));
 
     let (code, body) = web_request(&app, "/api/devices", local, origin, Some(&device)).await;
     assert_eq!(code, StatusCode::OK, "{body}");
@@ -328,11 +440,16 @@ async fn web_ui_registers_and_revokes_devices_and_saves_vaults() {
         StatusCode::UNAUTHORIZED
     );
 
-    let vault = json!({ "id": "work", "path": dir.join("work") });
+    let vault =
+        json!({ "id": "work", "path": dir.join("work"), "max_file_size_bytes": 5 * 1024 * 1024 });
     let (code, body) = web_request(&app, "/api/vaults", local, origin, Some(&vault)).await;
     assert_eq!(code, StatusCode::OK, "{body}");
-    assert!(body.contains("Restart PlainSync"));
-    assert!(Config::load(&path).unwrap().vaults.contains_key("work"));
+    assert!(body.contains("Restarting PlainSync"));
+    assert!(*restart_rx.borrow());
+    assert_eq!(
+        Config::load(&path).unwrap().vaults["work"].max_file_size_bytes,
+        5 * 1024 * 1024
+    );
     let (_, body) = web_request(&app, "/api/status", local, None, None).await;
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["vaults"]

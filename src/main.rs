@@ -1,12 +1,14 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 use plainsync::api::{AppState, router};
@@ -17,7 +19,7 @@ use plainsync::scanner::scan_vault;
 use plainsync::storage::cleanup_expired_trash;
 use plainsync::token::{generate_device_token, import_qr, lan_url};
 use plainsync::watcher::BackgroundHandle;
-use plainsync::{self_update, web_ui};
+use plainsync::{autostart, self_update, web_ui};
 
 #[derive(Parser)]
 #[command(
@@ -65,6 +67,15 @@ enum Commands {
         /// Path to TOML config file (falls back to PLAINSYNC_CONFIG, ./config.toml, <exe_dir>/config.toml).
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Run without a console and append to plainsync.log (Windows only).
+        #[arg(long)]
+        background: bool,
+    },
+    /// Manage startup at Windows sign-in for the current user.
+    Autostart {
+        action: AutostartAction,
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
     /// Run a manual vault rescan against disk (e.g. to confirm a mass deletion).
     Rescan {
@@ -95,6 +106,13 @@ enum Commands {
         #[command(subcommand)]
         action: TokenAction,
     },
+}
+
+#[derive(Clone, ValueEnum)]
+enum AutostartAction {
+    On,
+    Off,
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -154,10 +172,18 @@ enum TokenAction {
 }
 
 const DEFAULT_WORKER_THREADS: usize = 2;
+const DEFAULT_WEB_UI_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8788);
+const RESTART_ENV: &str = "PLAINSYNC_RESTARTED";
+#[cfg(windows)]
+const BACKGROUND_ENV: &str = "PLAINSYNC_DETACHED";
 
 fn main() -> ExitCode {
     #[cfg(windows)]
     self_update::cleanup_old_executable();
+
+    if std::env::args_os().len() == 1 {
+        return report(run_serve(None, false, true));
+    }
 
     match Cli::parse().command {
         Commands::Init {
@@ -264,28 +290,209 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Commands::Serve { config } => {
-            init_tracing();
-            let (cfg, max_blocking_threads, config_path) = match load_runtime_config(config) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let rt = match build_runtime(max_blocking_threads) {
-                Ok(rt) => rt,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            if let Err(err) = rt.block_on(run_server(cfg, config_path)) {
-                eprintln!("error: {err}");
-                return ExitCode::FAILURE;
+        Commands::Serve { config, background } => report(run_serve(config, background, false)),
+        Commands::Autostart { action, config } => report((|| {
+            if !cfg!(windows) {
+                return Err("autostart is supported on Windows only".into());
             }
-            ExitCode::SUCCESS
+            let (enabled, config_path) = match action {
+                AutostartAction::On => (Some(true), resolve_config_path(config)?),
+                AutostartAction::Off => (Some(false), PathBuf::new()),
+                AutostartAction::Status => (None, PathBuf::new()),
+            };
+            let enabled = autostart::configure(enabled, &config_path)?;
+            println!("Start with Windows: {}", if enabled { "on" } else { "off" });
+            Ok(())
+        })()),
+    }
+}
+
+fn run_serve(config: Option<PathBuf>, background: bool, quick_start: bool) -> Result<(), String> {
+    if background && !cfg!(windows) {
+        return Err("--background is supported on Windows only".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("executable path: {e}"))?;
+    let exe_dir = exe.parent().ok_or("executable has no parent directory")?;
+    let config_path = find_config_path(config)?.map_or_else(
+        || {
+            if quick_start {
+                init_quick_start(exe_dir)
+            } else {
+                Err(CONFIG_NOT_FOUND.into())
+            }
+        },
+        Ok,
+    )?;
+    #[cfg(windows)]
+    if background && std::env::var_os(BACKGROUND_ENV).is_none() {
+        return start_in_background(&exe, &config_path);
+    }
+
+    init_tracing();
+    let mut config = Config::load(&config_path)?;
+    if quick_start && config.web_ui_addr.is_none() {
+        if config.listen_addr.port() == DEFAULT_WEB_UI_ADDR.port() {
+            return Err("set web_ui_addr to a different port from listen_addr".into());
         }
+        config.web_ui_addr = Some(DEFAULT_WEB_UI_ADDR);
+    }
+    let restarting = std::env::var_os(RESTART_ENV).is_some();
+    let Some(_lock) = lock_server(&config.db_path, restarting)? else {
+        println!(
+            "PlainSync is already running for {}.",
+            config.db_path.display()
+        );
+        if let Some(addr) = config.web_ui_addr.filter(|addr| addr.port() != 0) {
+            open_browser(addr);
+        }
+        return Ok(());
+    };
+    let rt = build_runtime(resolve_max_blocking_threads(config.max_blocking_threads)?)?;
+    let open_ui = quick_start && !restarting;
+    let vault_directory = quick_start.then(|| exe_dir.to_path_buf());
+    let restart = rt.block_on(run_server(config, config_path, vault_directory, open_ui))?;
+    drop(rt);
+    if restart {
+        restart_server(&exe)?;
+    }
+    Ok(())
+}
+
+fn init_quick_start(exe_dir: &Path) -> Result<PathBuf, String> {
+    let config = exe_dir.join("config.toml");
+    let db = exe_dir.join("plainsync.db");
+    let result = config_edit::init(
+        &config,
+        INIT_LISTEN_ADDR,
+        Some(&DEFAULT_WEB_UI_ADDR.to_string()),
+        &db,
+        false,
+    );
+    // Another first launch may have created the config while we waited for its edit lock.
+    if let Err(error) = result
+        && !config.is_file()
+    {
+        return Err(error);
+    }
+    Ok(config)
+}
+
+fn lock_server(db_path: &Path, restarting: bool) -> Result<Option<File>, String> {
+    let mut lock_path = db_path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+    let error = |e: io::Error| format!("server lock {}: {e}", lock_path.display());
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(error)?;
+    }
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(error)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(Some(lock)),
+            Err(TryLockError::WouldBlock) if restarting && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(e)) => return Err(error(e)),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn start_in_background(exe: &Path, config: &Path) -> Result<(), String> {
+    let config = std::path::absolute(config).map_err(|e| format!("config path: {e}"))?;
+    let directory = config.parent().ok_or("config has no parent directory")?;
+    let log_path = directory.join("plainsync.log");
+    let log = File::options()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("failed to open {}: {e}", log_path.display()))?;
+    let stderr = log
+        .try_clone()
+        .map_err(|e| format!("failed to open log for stderr: {e}"))?;
+    let mut command = Command::new(exe);
+    detach(&mut command);
+    command
+        .args(["serve", "--background", "--config"])
+        .arg(&config)
+        .current_dir(directory)
+        .env(BACKGROUND_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(log)
+        .stderr(stderr)
+        .spawn()
+        .map_err(|e| format!("failed to start PlainSync in the background: {e}"))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn detach(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+}
+
+fn restart_server(exe: &Path) -> Result<(), String> {
+    let mut command = Command::new(exe);
+    command
+        .args(std::env::args_os().skip(1))
+        .env(RESTART_ENV, "1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Preserve the PID for systemd and containers. The lock closes on exec.
+        Err(format!("failed to restart PlainSync: {}", command.exec()))
+    }
+    #[cfg(not(unix))]
+    {
+        #[cfg(windows)]
+        if std::env::var_os(BACKGROUND_ENV).is_some() {
+            detach(&mut command);
+        }
+        command
+            .spawn()
+            .map_err(|e| format!("failed to restart PlainSync: {e}"))?;
+        Ok(())
+    }
+}
+
+fn open_browser(addr: SocketAddr) {
+    let url = format!("http://{addr}");
+    #[cfg(windows)]
+    let mut command = {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", &url]);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut cmd = Command::new(if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        });
+        cmd.arg(&url);
+        cmd
+    };
+    // Reap the launcher without delaying server startup or a duplicate launch.
+    if let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
 }
 
@@ -357,7 +564,13 @@ fn build_runtime(max_blocking_threads: usize) -> Result<tokio::runtime::Runtime,
         .map_err(|e| format!("failed to build tokio runtime: {e}"))
 }
 
+const CONFIG_NOT_FOUND: &str = "config file not found; pass --config <path>, set PLAINSYNC_CONFIG, or place config.toml in the current directory or next to the binary";
+
 fn resolve_config_path(cli_path: Option<PathBuf>) -> Result<PathBuf, String> {
+    find_config_path(cli_path)?.ok_or_else(|| CONFIG_NOT_FOUND.into())
+}
+
+fn find_config_path(cli_path: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
     let env_path = std::env::var_os("PLAINSYNC_CONFIG")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -373,27 +586,23 @@ fn resolve_config_path_with(
     env_path: Option<PathBuf>,
     cwd: &Path,
     exe_dir: Option<&Path>,
-) -> Result<PathBuf, String> {
+) -> Result<Option<PathBuf>, String> {
     if let Some(path) = cli_path {
-        return Ok(path);
+        return Ok(Some(path));
     }
     if let Some(path) = env_path {
-        return Ok(path);
+        return Ok(Some(path));
     }
-    let cwd_candidate = cwd.join("config.toml");
-    if cwd_candidate.exists() {
-        return Ok(cwd_candidate);
-    }
-    if let Some(dir) = exe_dir {
-        let exe_candidate = dir.join("config.toml");
-        if exe_candidate.exists() {
-            return Ok(exe_candidate);
+    for dir in [Some(cwd), exe_dir].into_iter().flatten() {
+        let candidate = dir.join("config.toml");
+        if candidate
+            .try_exists()
+            .map_err(|e| format!("failed to check {}: {e}", candidate.display()))?
+        {
+            return Ok(Some(candidate));
         }
     }
-    Err(
-        "config file not found; pass --config <path>, set PLAINSYNC_CONFIG, or place config.toml in the current directory or next to the binary"
-            .to_string(),
-    )
+    Ok(None)
 }
 
 fn init_tracing() {
@@ -402,6 +611,10 @@ fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_ansi(
+            std::env::var_os("NO_COLOR").is_none()
+                && (!cfg!(windows) || std::env::var_os("WT_SESSION").is_some()),
+        )
         .init();
 }
 
@@ -467,7 +680,12 @@ async fn run_rescan(
     Ok(())
 }
 
-async fn run_server(config: Config, config_path: PathBuf) -> Result<(), String> {
+async fn run_server(
+    config: Config,
+    config_path: PathBuf,
+    vault_directory: Option<PathBuf>,
+    open_ui: bool,
+) -> Result<bool, String> {
     let db = Arc::new(Database::open(&config.db_path)?);
 
     let mut vault_ids: Vec<String> = config.vaults.keys().cloned().collect();
@@ -526,6 +744,7 @@ async fn run_server(config: Config, config_path: PathBuf) -> Result<(), String> 
         .map_err(|e| format!("failed to bind {listen_addr}: {e}"))?;
     tracing::info!(%listen_addr, "plainsync listening");
 
+    let (restart_tx, restart_rx) = watch::channel(false);
     let web_ui = if let Some(addr) = state.config().web_ui_addr {
         let listener = TcpListener::bind(addr)
             .await
@@ -534,9 +753,17 @@ async fn run_server(config: Config, config_path: PathBuf) -> Result<(), String> 
             .local_addr()
             .map_err(|e| format!("web UI address: {e}"))?;
         tracing::info!(url = %format_args!("http://{bound}"), "local web UI listening");
+        if open_ui {
+            open_browser(bound);
+        }
         Some((
             listener,
-            web_ui::router(state.clone(), config_path),
+            web_ui::router(
+                state.clone(),
+                config_path,
+                vault_directory,
+                restart_tx.clone(),
+            ),
             state.subscribe_shutdown(),
         ))
     } else {
@@ -546,12 +773,16 @@ async fn run_server(config: Config, config_path: PathBuf) -> Result<(), String> 
     let bg = BackgroundHandle::start(state);
     let shutdown_tx = bg.shutdown_sender();
 
+    let mut restart_signal = restart_rx.clone();
     let serve = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        tokio::select! {
+            () = shutdown_signal() => {}
+            _ = restart_signal.wait_for(|restart| *restart) => {}
+        }
         let _ = shutdown_tx.send(true);
     });
     let serve_res = if let Some((listener, app, mut shutdown)) = web_ui {
@@ -578,7 +809,8 @@ async fn run_server(config: Config, config_path: PathBuf) -> Result<(), String> 
         }
     }
 
-    serve_res
+    serve_res?;
+    Ok(*restart_rx.borrow())
 }
 
 fn report(result: Result<(), String>) -> ExitCode {
@@ -799,6 +1031,25 @@ mod tests {
     use plainsync::token::{hex_encode, random_bytes};
 
     #[test]
+    fn generates_quick_start_config_next_to_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = init_quick_start(dir.path()).unwrap();
+        assert_eq!(path, dir.path().join("config.toml"));
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.listen_addr.to_string(), "0.0.0.0:8787");
+        assert_eq!(config.web_ui_addr, Some(DEFAULT_WEB_UI_ADDR));
+        assert_eq!(
+            config.db_path,
+            fs::canonicalize(dir.path()).unwrap().join("plainsync.db")
+        );
+        assert!(config.vaults.is_empty());
+        let with_comment = format!("# keep\n{}", fs::read_to_string(&path).unwrap());
+        fs::write(&path, &with_comment).unwrap();
+        init_quick_start(dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), with_comment);
+    }
+
+    #[test]
     fn parses_http_healthcheck_urls() {
         assert_eq!(
             parse_http_url("http://127.0.0.1:8787/healthz").unwrap(),
@@ -855,14 +1106,17 @@ mod tests {
         std::fs::create_dir_all(&exe_dir).unwrap();
 
         // 1. None found -> error.
-        assert!(resolve_config_path_with(None, None, &cwd, Some(&exe_dir)).is_err());
+        assert_eq!(
+            resolve_config_path_with(None, None, &cwd, Some(&exe_dir)).unwrap(),
+            None
+        );
 
         // 2. Exe dir fallback works when cwd has no config.toml.
         let exe_cfg = exe_dir.join("config.toml");
         std::fs::write(&exe_cfg, "").unwrap();
         assert_eq!(
             resolve_config_path_with(None, None, &cwd, Some(&exe_dir)).unwrap(),
-            exe_cfg
+            Some(exe_cfg)
         );
 
         // 3. CWD config.toml takes precedence over exe_dir.
@@ -870,14 +1124,14 @@ mod tests {
         std::fs::write(&cwd_cfg, "").unwrap();
         assert_eq!(
             resolve_config_path_with(None, None, &cwd, Some(&exe_dir)).unwrap(),
-            cwd_cfg
+            Some(cwd_cfg)
         );
 
         // 4. Env overrides cwd and exe_dir.
         let env_cfg = base.join("env.toml");
         assert_eq!(
             resolve_config_path_with(None, Some(env_cfg.clone()), &cwd, Some(&exe_dir)).unwrap(),
-            env_cfg
+            Some(env_cfg.clone())
         );
 
         // 5. CLI --config overrides everything.
@@ -885,7 +1139,7 @@ mod tests {
         assert_eq!(
             resolve_config_path_with(Some(cli_cfg.clone()), Some(env_cfg), &cwd, Some(&exe_dir))
                 .unwrap(),
-            cli_cfg
+            Some(cli_cfg)
         );
 
         let _ = std::fs::remove_dir_all(&base);

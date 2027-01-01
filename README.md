@@ -14,6 +14,23 @@ Lightweight self-hosted sync server for Obsidian vaults and other folders stored
 
 Download the binary for your platform and verify its SHA-256 against `SHA256SUMS` from the same release. Linux x86-64 and ARM64 builds use glibc (Debian 12 or a compatible distribution). Windows x86-64 and macOS ARM64 binaries are attached when the release runner has the corresponding toolchain. On Linux or macOS, make the downloaded file executable before running it. [GitHub Releases](https://github.com/leftdima/plainsync/releases)
 
+### Windows double-click setup
+
+1. Put the executable in a folder you can write to, outside the folder you want to sync. Double-click it. On Linux or macOS, run it without arguments for the same setup.
+2. On first launch, PlainSync creates `config.toml` and `plainsync.db` next to the executable. The sync API listens on port `8787` on your network and the browser opens the local administration page at `http://127.0.0.1:8788`.
+3. Under **Add a vault**, choose the existing folder you want to sync. The directory field starts with the executable’s folder as a starting point. Leave **Max file size (MB)** empty to inherit the server setting, or enter a limit in MiB. Click **Save and restart**, then register a device and scan its QR code.
+4. On Windows, enable **Start with Windows** to run PlainSync in the background when you sign in. The setting applies to your Windows account and requires no administrator rights.
+
+```powershell
+.\plainsync.exe autostart on --config "C:\My PlainSync\config.toml"
+.\plainsync.exe autostart status
+.\plainsync.exe autostart off
+```
+
+Use `serve --background --config PATH` to start in the background immediately on Windows. Background processes resolve relative paths from the configuration folder and append to `plainsync.log` there. When starting in the background, use absolute paths in an existing configuration if you previously ran it from a different working directory.
+
+### Command-line setup
+
 Run these commands from the directory where you want to keep `config.toml` and the SQLite database. Use the downloaded executable's filename or place it on your PATH as `plainsync` (`plainsync.exe` on Windows).
 
 ```sh
@@ -25,7 +42,7 @@ plainsync serve
 
 - `init` defaults to `./config.toml`, API address `0.0.0.0:8787`, and DB path `./plainsync.db`. Use `--force` to replace an existing config.
 - `vault add` takes an existing directory. It can create the config on first use and accepts `--max-mb` (MiB), `--trash-days`, and repeatable `--ignore` overrides. Restart the server after adding a vault.
-- You can omit `--web-ui-addr` to leave the administration page disabled. When enabled, open `http://127.0.0.1:8788` on the host running the server. The page shows active vaults and devices, issues and revokes device tokens, and saves new vaults to the configuration. Keep this port local to the host and point reverse proxies or tunnels at the sync API port.
+- You can omit `--web-ui-addr` to leave the administration page disabled when starting with `serve`. When enabled, open `http://127.0.0.1:8788` on the host running the server. The page shows active vaults and devices, issues and revokes device tokens, and restarts the server after saving a new vault. Keep this port local to the host and point reverse proxies or tunnels at the sync API port.
 - From another terminal, run `plainsync token new --vault main --device phone --local-url auto --qr`. The import URI is printed on stdout and the QR code on stderr. The detected LAN IPv4 address uses the API port. Phones need an API listener that is reachable over the LAN.
 - Run `plainsync self-update --check` to check for a newer version and `plainsync self-update` to verify and install it. Restart a running server to use the new executable. Docker installations update through Docker Compose.
 
@@ -86,7 +103,11 @@ To replace a token, revoke it first, then run `token new` again. Updating device
 
 Mount `/data` (`db_path`) strictly on a **local filesystem** (ext4, xfs, apfs, btrfs, local Docker volume). Do **not** place the SQLite WAL database on NFS, SMB/CIFS, sshfs, or other network filesystems—network file locking breaks WAL consistency and can corrupt metadata.
 
+One running server can manage multiple vaults. Its SQLite database stores their indexes, deletion history, and device registrations separately by vault ID. PlainSync holds an exclusive lock on `<db_path>.lock` while serving. A second launch with the same database exits successfully and opens the local administration page if configured. For independent servers, use separate databases, vault folders, and listening ports. On Windows, **Start with Windows** registers one server per user.
+
 ## Cloudflare Tunnel / WAF note
+
+The default maximum file size is **90 MiB** (94,371,840 bytes), leaving room under Cloudflare’s **100 MB per request** upload limit on Free and Pro plans. Use `max_file_size_bytes` globally or per vault to set a different limit. [Cloudflare upload limits](https://developers.cloudflare.com/cache/concepts/default-cache-behavior/#upload-limits)
 
 If you route PlainSync through Cloudflare Tunnel or Cloudflare Proxy, Managed WAF / OWASP rules can falsely trigger `403 Forbidden` on Markdown notes containing code snippets, SQL, HTML, or special characters in `?path=`.
 
@@ -118,8 +139,8 @@ PlainSync clients check `protocol_version` on `/api/v1/info`. You can update the
 
 | Server (`plainsync`) | Client | Protocol | Notes |
 | --- | --- | --- | --- |
-| `0.1.x` – `0.4.x` | PlainSync for Obsidian `0.1.x` – `0.3.x` | `v1` (`/api/v1/`) | Plugin `0.3.2+` (Keychain token storage, typing-idle debounce, mobile toast/progress UI, built-in ignores) and server `0.4.x` (native CLI, local administration page, and verified updates) recommended. |
-| `0.3.x` – `0.4.x` | PlainSync for Android `0.1.x` | `v1` (`/api/v1/`) | Server `0.4.x` recommended for resumable downloads via HTTP `Range` and QR setup. |
+| `0.1.x` – `0.6.x` | PlainSync for Obsidian `0.1.x` – `0.3.x` | `v1` (`/api/v1/`) | Plugin `0.3.2+` recommended. Server `0.6.x` adds double-click setup and Windows sign-in startup. |
+| `0.3.x` – `0.6.x` | PlainSync for Android `0.1.x` | `v1` (`/api/v1/`) | Server `0.4.x+` recommended for resumable downloads via HTTP `Range` and QR setup. |
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
 

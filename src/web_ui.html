@@ -20,6 +20,12 @@
 <p id="server"></p>
 <p id="network-note"></p>
 <p id="status" role="status"></p>
+<section id="autostart" hidden>
+  <h2>Start with Windows</h2>
+  <p id="autostart-status" role="status"></p>
+  <button id="autostart-on" type="button" disabled>Enable</button>
+  <button id="autostart-off" type="button" disabled>Disable</button>
+</section>
 <section>
   <h2>Vaults and devices</h2>
   <div id="vaults"></div>
@@ -46,13 +52,15 @@
   <form id="vault-form">
     <label>Vault ID <input name="id" required></label>
     <label>Vault directory on this computer <input name="path" required></label>
-    <button>Save vault</button>
+    <label>Max file size (MB) <input name="max_mb" type="number" min="1" step="1" placeholder="Server default"></label>
+    <button>Save and restart</button>
   </form>
 </section>
 <script>
   const byId = (id) => document.getElementById(id);
   const deviceForm = byId('device-form');
   const vaultSelect = deviceForm.elements.vault;
+  const vaultForm = byId('vault-form');
   const status = byId('status');
   let qrUrl;
 
@@ -79,7 +87,10 @@
       ? 'The sync API is bound to loopback. Phones on the LAN cannot reach it.' : '';
     const selected = vaultSelect.value;
     vaultSelect.replaceChildren();
-    if (prefill) deviceForm.elements.local_url.value = data.local_url || '';
+    if (prefill) {
+      deviceForm.elements.local_url.value = data.local_url || '';
+      vaultForm.elements.path.value = data.vault_directory || '';
+    }
     const list = byId('vaults');
     list.replaceChildren();
     deviceForm.querySelector('button').disabled = data.vaults.length === 0;
@@ -111,6 +122,7 @@
       list.append(title, details, devices);
     }
     if (data.vaults.some((vault) => vault.id === selected)) vaultSelect.value = selected;
+    return data;
   }
 
   function dismiss() {
@@ -156,16 +168,56 @@
     }
   };
 
-  byId('vault-form').onsubmit = async (event) => {
+  vaultForm.onsubmit = async (event) => {
     event.preventDefault();
-    const form = event.currentTarget;
-    const data = Object.fromEntries(new FormData(form));
+    const { id, path, max_mb } = Object.fromEntries(new FormData(vaultForm));
+    const size = max_mb ? Number(max_mb) * 1024 * 1024 : null;
+    if (size !== null && !Number.isSafeInteger(size)) {
+      status.textContent = 'Max file size is too large.';
+      return;
+    }
+    const button = vaultForm.querySelector('button');
+    button.disabled = true;
     try {
-      const result = await request('/api/vaults', data);
+      const result = await request('/api/vaults', { id, path, max_file_size_bytes: size });
       status.textContent = result.message;
-      form.reset();
+      vaultForm.reset();
+      for (let attempt = 0; attempt < 30; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        const server = await refresh(true).catch(() => null);
+        if (server?.vaults.some((vault) => vault.id === id)) {
+          status.textContent = 'Vault saved and PlainSync restarted.';
+          return;
+        }
+      }
+      status.textContent = 'Vault saved. Refresh this page when PlainSync is ready.';
     } catch (error) { status.textContent = error.message; }
+    finally { button.disabled = false; }
   };
-  refresh(true).catch((error) => { status.textContent = error.message; });
+
+  async function updateAutostart(data) {
+    const on = byId('autostart-on');
+    const off = byId('autostart-off');
+    const message = byId('autostart-status');
+    on.disabled = off.disabled = true;
+    try {
+      const setting = await request('/api/autostart', data);
+      message.textContent = setting.enabled ? 'Enabled' : 'Disabled';
+      on.disabled = setting.enabled;
+      off.disabled = !setting.enabled;
+    } catch (error) {
+      message.textContent = error.message;
+      on.disabled = off.disabled = false;
+    }
+  }
+
+  byId('autostart-on').onclick = () => updateAutostart({ enabled: true });
+  byId('autostart-off').onclick = () => updateAutostart({ enabled: false });
+  refresh(true).then((data) => {
+    if (data.windows_autostart) {
+      byId('autostart').hidden = false;
+      updateAutostart();
+    }
+  }).catch((error) => { status.textContent = error.message; });
 </script>
 </html>

@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -14,6 +15,23 @@ use crate::storage::{
 };
 
 const MAX_CONCURRENT_RETRY: usize = 3;
+
+fn first_oversize_warning(root: &Path, path: &str) -> bool {
+    static WARNED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+    WARNED.lock().unwrap().insert(root.join(path))
+}
+
+fn warn_oversize(vault: &VaultConfig, path: &str, size: u64) {
+    if first_oversize_warning(&vault.root, path) {
+        tracing::warn!(
+            vault = %vault.id,
+            %path,
+            size,
+            max_file_size_bytes = vault.max_file_size_bytes,
+            "skipping file on disk exceeding max_file_size_bytes"
+        );
+    }
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ScanStats {
@@ -216,13 +234,7 @@ pub async fn scan_vault(
             }
             Ok(Some(vp)) => {
                 if wf.size > max_bytes {
-                    tracing::warn!(
-                        vault = vault_id,
-                        path = %vp.path,
-                        size = wf.size,
-                        max_file_size_bytes = max_bytes,
-                        "skipping file on disk exceeding max_file_size_bytes"
-                    );
+                    warn_oversize(&vault, &vp.path, wf.size);
                     stats.skipped_invalid += 1;
                     // Track existing oversized files separately so empty-root fuse still sees 0
                     // indexable files while their own DB entries are not falsely tombstoned.
@@ -772,13 +784,7 @@ async fn reconcile_disk_file(
             match stat_rel_path_sig_no_follow(&root, &vp.path) {
                 Ok(Some(DiskNodeSig::File(sig))) => {
                     if sig.size > max_bytes {
-                        tracing::warn!(
-                            vault = %vid,
-                            path = %vp.path,
-                            size = sig.size,
-                            max_file_size_bytes = max_bytes,
-                            "skipping file on disk exceeding max_file_size_bytes"
-                        );
+                        warn_oversize(&vault, &vp.path, sig.size);
                         return Ok(FileSyncOutcome::SkippedInvalidOrConflict);
                     }
                     if !force_hash
@@ -819,13 +825,7 @@ async fn reconcile_disk_file(
             };
 
             if sig_hashed.size > max_bytes {
-                tracing::warn!(
-                    vault = %vid,
-                    path = %vp.path,
-                    size = sig_hashed.size,
-                    max_file_size_bytes = max_bytes,
-                    "skipping file on disk exceeding max_file_size_bytes"
-                );
+                warn_oversize(&vault, &vp.path, sig_hashed.size);
                 return Ok(FileSyncOutcome::SkippedInvalidOrConflict);
             }
 
@@ -988,6 +988,16 @@ async fn reconcile_disk_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_file_warns_once_per_path_across_checks() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        assert!(first_oversize_warning(first.path(), "large.bin"));
+        assert!(!first_oversize_warning(first.path(), "large.bin"));
+        assert!(first_oversize_warning(second.path(), "large.bin"));
+        assert!(first_oversize_warning(first.path(), "another.bin"));
+    }
 
     #[test]
     fn mass_delete_fuse_math_exact_boundaries() {

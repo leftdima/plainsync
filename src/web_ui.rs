@@ -11,8 +11,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use crate::api::AppState;
+use crate::autostart;
 use crate::config_edit::{VaultSpec, add_vault};
 use crate::token::{generate_device_token, import_qr, lan_url};
 
@@ -21,13 +23,21 @@ struct WebState {
     server: Arc<AppState>,
     config_path: Arc<PathBuf>,
     local_url: Option<String>,
+    vault_directory: Option<PathBuf>,
+    restart: watch::Sender<bool>,
 }
 
-pub fn router(server: Arc<AppState>, config_path: PathBuf) -> Router {
+pub fn router(
+    server: Arc<AppState>,
+    config_path: PathBuf,
+    vault_directory: Option<PathBuf>,
+    restart: watch::Sender<bool>,
+) -> Router {
     let local_url = lan_url(server.config().listen_addr).ok();
     Router::new()
         .route("/", get(|| async { Html(include_str!("web_ui.html")) }))
         .route("/api/status", get(status))
+        .route("/api/autostart", get(autostart_status).post(set_autostart))
         .route("/api/devices", post(new_device))
         .route("/api/devices/revoke", post(revoke_device))
         .route("/api/vaults", post(new_vault))
@@ -37,7 +47,16 @@ pub fn router(server: Arc<AppState>, config_path: PathBuf) -> Router {
             server,
             config_path: Arc::new(config_path),
             local_url,
+            vault_directory,
+            restart,
         })
+}
+
+fn display_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}").into();
+    }
+    path.strip_prefix(r"\\?\").unwrap_or(path).into()
 }
 
 fn loopback_host(authority: &Authority) -> bool {
@@ -111,6 +130,7 @@ async fn status(State(state): State<WebState>) -> Response {
         let vaults = vaults
             .into_iter()
             .map(|vault| {
+                let path = vault.root.to_string_lossy();
                 let mut names: Vec<_> = devices
                     .iter()
                     .filter(|d| d.vault_id == vault.id)
@@ -119,7 +139,7 @@ async fn status(State(state): State<WebState>) -> Response {
                 names.sort();
                 Ok(json!({
                     "id": vault.id,
-                    "path": vault.root.to_string_lossy(),
+                    "path": display_path(&path),
                     "live_files": db.count_live_entries(&vault.id)?,
                     "seq": db.vault_info(&vault.id)?.seq,
                     "devices": names,
@@ -131,6 +151,9 @@ async fn status(State(state): State<WebState>) -> Response {
             "listen_addr": config.listen_addr.to_string(),
             "listen_loopback": config.listen_addr.ip().is_loopback(),
             "local_url": state.local_url,
+            "vault_directory": state.vault_directory.as_ref()
+                .map(|path| display_path(&path.to_string_lossy()).into_owned()),
+            "windows_autostart": cfg!(windows),
             "vaults": vaults,
         }))
     })
@@ -199,7 +222,32 @@ async fn revoke_device(
 async fn new_vault(State(state): State<WebState>, Json(vault): Json<VaultSpec>) -> Response {
     work(StatusCode::BAD_REQUEST, move || {
         add_vault(&state.config_path, vault)?;
-        Ok(json!({ "message": "Vault saved. Restart PlainSync to start watching it." }))
+        state.restart.send_replace(true);
+        Ok(json!({ "message": "Vault saved. Restarting PlainSync…" }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct SetAutostart {
+    enabled: bool,
+}
+
+async fn autostart_status(State(state): State<WebState>) -> Response {
+    update_autostart(state, None).await
+}
+
+async fn set_autostart(
+    State(state): State<WebState>,
+    Json(setting): Json<SetAutostart>,
+) -> Response {
+    update_autostart(state, Some(setting.enabled)).await
+}
+
+async fn update_autostart(state: WebState, enabled: Option<bool>) -> Response {
+    work(StatusCode::BAD_REQUEST, move || {
+        let enabled = autostart::configure(enabled, &state.config_path)?;
+        Ok(json!({ "enabled": enabled }))
     })
     .await
 }
@@ -219,5 +267,17 @@ async fn work(
             )
                 .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn displays_windows_paths_without_verbatim_prefixes() {
+        assert_eq!(display_path(r"\\?\C:\Мои заметки"), r"C:\Мои заметки");
+        assert_eq!(display_path(r"\\?\UNC\server\share"), r"\\server\share");
+        assert_eq!(display_path("/home/me/notes"), "/home/me/notes");
     }
 }

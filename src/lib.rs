@@ -1,5 +1,6 @@
 pub mod api;
 pub mod auth;
+pub mod autostart;
 pub mod config;
 pub mod config_edit;
 pub mod db;
