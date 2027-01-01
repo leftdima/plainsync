@@ -23,6 +23,8 @@ pub const DEFAULT_MASS_DELETE_MIN_FILES: usize = 20;
 struct RawConfig {
     #[serde(default = "default_listen_addr")]
     listen_addr: String,
+    #[serde(default)]
+    web_ui_addr: Option<String>,
     db_path: PathBuf,
     #[serde(default = "default_max_file_size_bytes")]
     max_file_size_bytes: u64,
@@ -130,6 +132,7 @@ pub struct VaultConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen_addr: SocketAddr,
+    pub web_ui_addr: Option<SocketAddr>,
     pub db_path: PathBuf,
     pub max_file_size_bytes: u64,
     pub trash_ttl_days: u64,
@@ -162,6 +165,21 @@ impl Config {
             .listen_addr
             .parse()
             .map_err(|e| format!("invalid listen_addr {:?}: {e}", raw.listen_addr))?;
+        let web_ui_addr = raw
+            .web_ui_addr
+            .map(|value| {
+                let addr: SocketAddr = value
+                    .parse()
+                    .map_err(|e| format!("invalid web_ui_addr {value:?}: {e}"))?;
+                if !addr.ip().is_loopback() {
+                    return Err("web_ui_addr must be a loopback address".into());
+                }
+                if addr.port() == listen_addr.port() {
+                    return Err("web_ui_addr must use a different port from listen_addr".into());
+                }
+                Ok::<_, String>(addr)
+            })
+            .transpose()?;
 
         if raw.max_file_size_bytes == 0 {
             return Err("max_file_size_bytes must be > 0".into());
@@ -181,10 +199,6 @@ impl Config {
         if raw.mass_delete_min_files == 0 {
             return Err("mass_delete_min_files must be > 0".into());
         }
-        if raw.vaults.is_empty() {
-            return Err("at least one [[vaults]] entry is required".into());
-        }
-
         let ignore = IgnoreRules::new(&raw.ignore)?;
 
         let mut vaults = HashMap::with_capacity(raw.vaults.len());
@@ -341,6 +355,7 @@ impl Config {
 
         Ok(Config {
             listen_addr,
+            web_ui_addr,
             db_path: verified_db_path,
             max_file_size_bytes: raw.max_file_size_bytes,
             trash_ttl_days: raw.trash_ttl_days,

@@ -231,6 +231,19 @@ pub struct Database {
 }
 
 impl Database {
+    pub fn device_counts(path: &Path) -> Result<HashMap<String, i64>, String> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("failed to open SQLite database {}: {e}", path.display()))?;
+        let query = || -> rusqlite::Result<_> {
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            let mut stmt =
+                conn.prepare("SELECT vault_id, COUNT(*) FROM device_tokens GROUP BY vault_id")?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        };
+        query().map_err(|e| format!("failed to count devices: {e}"))
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Ok(meta) = fs::symlink_metadata(path)
             && meta.file_type().is_symlink()

@@ -11,11 +11,13 @@ use tracing_subscriber::EnvFilter;
 
 use plainsync::api::{AppState, router};
 use plainsync::config::{Config, DEFAULT_LISTEN_ADDR, read_listen_addr};
+use plainsync::config_edit::{self, INIT_DB_PATH, INIT_LISTEN_ADDR, VaultSpec};
 use plainsync::db::Database;
 use plainsync::scanner::scan_vault;
 use plainsync::storage::cleanup_expired_trash;
-use plainsync::token::{GeneratedToken, generate_device_token};
+use plainsync::token::{generate_device_token, import_qr, lan_url};
 use plainsync::watcher::BackgroundHandle;
+use plainsync::{self_update, web_ui};
 
 #[derive(Parser)]
 #[command(
@@ -30,6 +32,34 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Create a minimal config.toml.
+    Init {
+        #[arg(long, default_value = "./config.toml")]
+        config: PathBuf,
+        #[arg(long, default_value = INIT_LISTEN_ADDR)]
+        listen_addr: String,
+        /// Enable the local administration page, e.g. 127.0.0.1:8788.
+        #[arg(long)]
+        web_ui_addr: Option<String>,
+        #[arg(long, default_value = INIT_DB_PATH)]
+        db_path: PathBuf,
+        /// Replace an existing configuration.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Manage vault definitions in config.toml.
+    Vault {
+        #[command(subcommand)]
+        action: VaultAction,
+    },
+    /// Update this native executable from GitHub Releases.
+    SelfUpdate {
+        #[arg(long, default_value = "leftdima/plainsync")]
+        repo: String,
+        /// Report the latest version without replacing the executable.
+        #[arg(long)]
+        check: bool,
+    },
     /// Start the HTTP sync server and live filesystem watcher.
     Serve {
         /// Path to TOML config file (falls back to PLAINSYNC_CONFIG, ./config.toml, <exe_dir>/config.toml).
@@ -68,6 +98,30 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum VaultAction {
+    /// Add an existing directory as a vault.
+    Add {
+        id: String,
+        path: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Maximum file size in MiB.
+        #[arg(long)]
+        max_mb: Option<u64>,
+        #[arg(long)]
+        trash_days: Option<u64>,
+        /// Additional ignore patterns. Can be repeated.
+        #[arg(long, num_args = 1..)]
+        ignore: Vec<String>,
+    },
+    /// List configured vaults and their active device counts.
+    List {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum TokenAction {
     /// Register a device and print its Obsidian import URI.
     New {
@@ -77,8 +131,12 @@ enum TokenAction {
         device: String,
         #[arg(long)]
         server_url: Option<String>,
+        /// LAN URL, or "auto" to detect the LAN IPv4 address.
         #[arg(long)]
         local_url: Option<String>,
+        /// Print an import QR code to stderr.
+        #[arg(long)]
+        qr: bool,
         /// Path to TOML config file (falls back to PLAINSYNC_CONFIG, ./config.toml, <exe_dir>/config.toml).
         #[arg(long)]
         config: Option<PathBuf>,
@@ -98,9 +156,28 @@ enum TokenAction {
 const DEFAULT_WORKER_THREADS: usize = 2;
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    #[cfg(windows)]
+    self_update::cleanup_old_executable();
 
-    match cli.command {
+    match Cli::parse().command {
+        Commands::Init {
+            config,
+            listen_addr,
+            web_ui_addr,
+            db_path,
+            force,
+        } => report(
+            config_edit::init(
+                &config,
+                &listen_addr,
+                web_ui_addr.as_deref(),
+                &db_path,
+                force,
+            )
+            .map(|()| println!("Created {}", config.display())),
+        ),
+        Commands::Vault { action } => report(manage_vaults(action)),
+        Commands::SelfUpdate { repo, check } => report(self_update::run(&repo, check)),
         Commands::Token {
             action:
                 TokenAction::New {
@@ -108,23 +185,38 @@ fn main() -> ExitCode {
                     device,
                     server_url,
                     local_url,
+                    qr,
                     config,
                 },
-        } => match generate_device_token(&vault, &device, server_url, local_url).and_then(
-            |generated| {
-                activate_device(config, &vault, &device, &generated)?;
-                Ok(generated.import_uri)
-            },
-        ) {
-            Ok(import_uri) => {
-                println!("{import_uri}");
-                ExitCode::SUCCESS
+        } => report((|| {
+            let config = Config::load(&resolve_config_path(config)?)?;
+            if !config.vaults.contains_key(&vault) {
+                return Err(format!("unknown vault {vault:?}"));
             }
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
+            let local_url = if local_url.as_deref() == Some("auto") {
+                if config.listen_addr.ip().is_loopback() {
+                    eprintln!(
+                        "warning: listen_addr is loopback; phones on the LAN cannot reach this server"
+                    );
+                }
+                Some(lan_url(config.listen_addr)?)
+            } else {
+                local_url
+            };
+            let generated = generate_device_token(&vault, &device, server_url, local_url)?;
+            let qr = qr.then(|| import_qr(&generated.import_uri)).transpose()?;
+            let db = Database::open(&config.db_path)?;
+            db.ensure_vault(&vault)?;
+            db.add_device_token(&vault, &device, &generated.token_sha256)?;
+            println!("{}", generated.import_uri);
+            if let Some(qr) = qr {
+                eprintln!(
+                    "{}",
+                    qr.render::<qrcode::render::unicode::Dense1x2>().build()
+                );
             }
-        },
+            Ok(())
+        })()),
         Commands::Token {
             action:
                 TokenAction::Revoke {
@@ -132,16 +224,9 @@ fn main() -> ExitCode {
                     device,
                     config,
                 },
-        } => match revoke_device(config, &vault, &device) {
-            Ok(()) => {
-                println!("Revoked device {device:?} in vault {vault:?}.");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("error: {error}");
-                ExitCode::FAILURE
-            }
-        },
+        } => report(revoke_device(config, &vault, &device).map(|()| {
+            println!("Revoked device {device:?} in vault {vault:?}.");
+        })),
         Commands::Healthcheck {
             url,
             config,
@@ -159,7 +244,7 @@ fn main() -> ExitCode {
             allow_mass_delete,
         } => {
             init_tracing();
-            let (cfg, max_blocking_threads) = match load_runtime_config(config) {
+            let (cfg, max_blocking_threads, _) = match load_runtime_config(config) {
                 Ok(pair) => pair,
                 Err(err) => {
                     eprintln!("error: {err}");
@@ -181,7 +266,7 @@ fn main() -> ExitCode {
         }
         Commands::Serve { config } => {
             init_tracing();
-            let (cfg, max_blocking_threads) = match load_runtime_config(config) {
+            let (cfg, max_blocking_threads, config_path) = match load_runtime_config(config) {
                 Ok(pair) => pair,
                 Err(err) => {
                     eprintln!("error: {err}");
@@ -195,7 +280,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            if let Err(err) = rt.block_on(run_server(cfg)) {
+            if let Err(err) = rt.block_on(run_server(cfg, config_path)) {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
@@ -204,11 +289,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn load_runtime_config(cli_path: Option<PathBuf>) -> Result<(Config, usize), String> {
+fn load_runtime_config(cli_path: Option<PathBuf>) -> Result<(Config, usize, PathBuf), String> {
     let config_path = resolve_config_path(cli_path)?;
     let config = Config::load(&config_path)?;
     let max_blocking = resolve_max_blocking_threads(config.max_blocking_threads)?;
-    Ok((config, max_blocking))
+    Ok((config, max_blocking, config_path))
 }
 
 fn parse_positive_threads(
@@ -382,7 +467,7 @@ async fn run_rescan(
     Ok(())
 }
 
-async fn run_server(config: Config) -> Result<(), String> {
+async fn run_server(config: Config, config_path: PathBuf) -> Result<(), String> {
     let db = Arc::new(Database::open(&config.db_path)?);
 
     let mut vault_ids: Vec<String> = config.vaults.keys().cloned().collect();
@@ -441,18 +526,43 @@ async fn run_server(config: Config) -> Result<(), String> {
         .map_err(|e| format!("failed to bind {listen_addr}: {e}"))?;
     tracing::info!(%listen_addr, "plainsync listening");
 
+    let web_ui = if let Some(addr) = state.config().web_ui_addr {
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("failed to bind web UI at {addr}: {e}"))?;
+        let bound = listener
+            .local_addr()
+            .map_err(|e| format!("web UI address: {e}"))?;
+        tracing::info!(url = %format_args!("http://{bound}"), "local web UI listening");
+        Some((
+            listener,
+            web_ui::router(state.clone(), config_path),
+            state.subscribe_shutdown(),
+        ))
+    } else {
+        None
+    };
+
     let bg = BackgroundHandle::start(state);
     let shutdown_tx = bg.shutdown_sender();
 
-    let serve_res = axum::serve(
+    let serve = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
         let _ = shutdown_tx.send(true);
-    })
-    .await
+    });
+    let serve_res = if let Some((listener, app, mut shutdown)) = web_ui {
+        let admin = axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = shutdown.wait_for(|stopping| *stopping).await;
+        });
+        let (api, admin) = tokio::join!(serve, admin);
+        api.and(admin)
+    } else {
+        serve.await
+    }
     .map_err(|e| format!("server error: {e}"));
 
     // Stop watcher, rescan timer, and trash cleaner cleanly BEFORE WAL checkpoint.
@@ -471,19 +581,69 @@ async fn run_server(config: Config) -> Result<(), String> {
     serve_res
 }
 
-fn activate_device(
-    config: Option<PathBuf>,
-    vault: &str,
-    name: &str,
-    generated: &GeneratedToken,
-) -> Result<(), String> {
-    let config = Config::load(&resolve_config_path(config)?)?;
-    if !config.vaults.contains_key(vault) {
-        return Err(format!("unknown vault {vault:?}"));
+fn report(result: Result<(), String>) -> ExitCode {
+    if let Err(error) = result {
+        eprintln!("error: {error}");
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
-    let db = Database::open(&config.db_path)?;
-    db.ensure_vault(vault)?;
-    db.add_device_token(vault, name, &generated.token_sha256)
+}
+
+fn manage_vaults(action: VaultAction) -> Result<(), String> {
+    match action {
+        VaultAction::Add {
+            id,
+            path,
+            config,
+            max_mb,
+            trash_days,
+            ignore,
+        } => {
+            let config =
+                resolve_config_path(config).unwrap_or_else(|_| PathBuf::from("config.toml"));
+            let max_file_size_bytes = max_mb
+                .map(|mb| mb.checked_mul(1024 * 1024).ok_or("--max-mb is too large"))
+                .transpose()?;
+            config_edit::add_vault(
+                &config,
+                VaultSpec {
+                    id,
+                    path,
+                    max_file_size_bytes,
+                    trash_ttl_days: trash_days,
+                    ignore,
+                },
+            )?;
+            println!(
+                "Updated {}. Restart a running server to watch the new vault.",
+                config.display()
+            );
+        }
+        VaultAction::List { config } => {
+            let config = Config::load(&resolve_config_path(config)?)?;
+            let counts = if config.db_path.try_exists().map_err(|e| {
+                format!("failed to check database {}: {e}", config.db_path.display())
+            })? {
+                Database::device_counts(&config.db_path)?
+            } else {
+                Default::default()
+            };
+            let mut vaults: Vec<_> = config.vaults.values().collect();
+            vaults.sort_by(|a, b| a.id.cmp(&b.id));
+            for vault in vaults {
+                println!(
+                    "{:?} path={:?} max_file_size_bytes={} trash_ttl_days={} devices={}",
+                    vault.id,
+                    vault.root,
+                    vault.max_file_size_bytes,
+                    vault.trash_ttl_days,
+                    counts.get(&vault.id).copied().unwrap_or(0),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn revoke_device(config: Option<PathBuf>, vault: &str, name: &str) -> Result<(), String> {

@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PlainSync</title>
+<style>
+  :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+  body { max-width: 48rem; margin: 2rem auto; padding: 0 1rem; }
+  section { border-block-start: 1px solid GrayText; margin-top: 1.5rem; }
+  form { display: grid; gap: .7rem; max-width: 32rem; }
+  label { display: grid; gap: .15rem; }
+  input, select, button { font: inherit; padding: .3rem .55rem; }
+  button { justify-self: start; cursor: pointer; }
+  li { margin-block: .4rem; overflow-wrap: anywhere; }
+  li button { margin-inline-start: .5rem; }
+  #enrollment img { display: block; max-width: 100%; height: auto; margin-block: .8rem; }
+  #uri { width: 100%; box-sizing: border-box; }
+</style>
+<h1>PlainSync</h1>
+<p id="server"></p>
+<p id="network-note"></p>
+<p id="status" role="status"></p>
+<section>
+  <h2>Vaults and devices</h2>
+  <div id="vaults"></div>
+</section>
+<section>
+  <h2>Register a device</h2>
+  <form id="device-form">
+    <label>Vault <select name="vault" required></select></label>
+    <label>Device name <input name="device" required></label>
+    <label>Local URL <input name="local_url" type="url" placeholder="http://192.168.1.10:8787"></label>
+    <label>Server URL (optional) <input name="server_url" type="url" placeholder="https://sync.example.com"></label>
+    <button>Generate token</button>
+  </form>
+  <div id="enrollment" hidden>
+    <p>Scan the QR code or copy the import URI. This token is shown once.</p>
+    <img alt="Device import QR code" id="qr">
+    <label>Import URI <input id="uri" readonly autocomplete="off"></label>
+    <button id="copy" type="button">Copy import URI</button>
+    <button id="dismiss" type="button">Dismiss</button>
+  </div>
+</section>
+<section>
+  <h2>Add a vault</h2>
+  <form id="vault-form">
+    <label>Vault ID <input name="id" required></label>
+    <label>Vault directory on this computer <input name="path" required></label>
+    <button>Save vault</button>
+  </form>
+</section>
+<script>
+  const byId = (id) => document.getElementById(id);
+  const deviceForm = byId('device-form');
+  const vaultSelect = deviceForm.elements.vault;
+  const status = byId('status');
+  let qrUrl;
+
+  async function request(path, data) {
+    const response = await fetch(path, data === undefined ? {} : {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+    if (!response.ok) {
+      const type = response.headers.get('content-type') || '';
+      throw new Error(type.includes('application/json') ? (await response.json()).error : await response.text());
+    }
+    return response.json();
+  }
+
+  async function refresh(prefill = false) {
+    const data = await request('/api/status');
+    byId('server').textContent = [
+      'Version ' + data.version, 'API ' + data.listen_addr,
+      'LAN ' + (data.local_url || 'unavailable'),
+    ].join(' · ');
+    byId('network-note').textContent = data.listen_loopback
+      ? 'The sync API is bound to loopback. Phones on the LAN cannot reach it.' : '';
+    const selected = vaultSelect.value;
+    vaultSelect.replaceChildren();
+    if (prefill) deviceForm.elements.local_url.value = data.local_url || '';
+    const list = byId('vaults');
+    list.replaceChildren();
+    deviceForm.querySelector('button').disabled = data.vaults.length === 0;
+    if (!data.vaults.length) list.textContent = 'No vaults configured. Add one below.';
+    for (const vault of data.vaults) {
+      vaultSelect.add(new Option(vault.id, vault.id));
+      const title = document.createElement('h3');
+      title.textContent = vault.id;
+      const details = document.createElement('p');
+      details.textContent = vault.path + ' · ' + vault.live_files + ' files · Sequence ' + vault.seq;
+      const devices = document.createElement('ul');
+      for (const device of vault.devices) {
+        const row = document.createElement('li');
+        row.textContent = device;
+        const button = document.createElement('button');
+        button.textContent = 'Revoke';
+        button.setAttribute('aria-label', 'Revoke ' + device + ' in ' + vault.id);
+        button.onclick = async () => {
+          if (!confirm('Revoke ' + device + ' in ' + vault.id + '?')) return;
+          try {
+            await request('/api/devices/revoke', { vault: vault.id, device });
+            status.textContent = 'Device revoked.';
+            await refresh();
+          } catch (error) { status.textContent = error.message; }
+        };
+        row.append(button);
+        devices.append(row);
+      }
+      list.append(title, details, devices);
+    }
+    if (data.vaults.some((vault) => vault.id === selected)) vaultSelect.value = selected;
+  }
+
+  function dismiss() {
+    if (qrUrl) URL.revokeObjectURL(qrUrl);
+    qrUrl = undefined;
+    byId('qr').removeAttribute('src');
+    byId('uri').value = '';
+    byId('enrollment').hidden = true;
+  }
+
+  deviceForm.onsubmit = async (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(deviceForm));
+    data.server_url = data.server_url || null;
+    data.local_url = data.local_url || null;
+    const button = deviceForm.querySelector('button');
+    button.disabled = true;
+    try {
+      const enrollment = await request('/api/devices', data);
+      dismiss();
+      qrUrl = URL.createObjectURL(new Blob([enrollment.qr_svg], { type: 'image/svg+xml' }));
+      byId('qr').src = qrUrl;
+      byId('uri').value = enrollment.import_uri;
+      byId('enrollment').hidden = false;
+      deviceForm.elements.device.value = '';
+      status.textContent = 'Device registered.';
+      await refresh();
+    } catch (error) { status.textContent = error.message; }
+    finally { button.disabled = false; }
+  };
+
+  byId('dismiss').onclick = dismiss;
+  window.addEventListener('pagehide', dismiss);
+  byId('copy').onclick = async () => {
+    const uri = byId('uri');
+    try {
+      await navigator.clipboard.writeText(uri.value);
+      status.textContent = 'Import URI copied.';
+    } catch {
+      uri.focus();
+      uri.select();
+      status.textContent = 'Use your device’s copy command to copy the selected URI.';
+    }
+  };
+
+  byId('vault-form').onsubmit = async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = Object.fromEntries(new FormData(form));
+    try {
+      const result = await request('/api/vaults', data);
+      status.textContent = result.message;
+      form.reset();
+    } catch (error) { status.textContent = error.message; }
+  };
+  refresh(true).catch((error) => { status.textContent = error.message; });
+</script>
+</html>

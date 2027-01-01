@@ -9,7 +9,26 @@ Lightweight self-hosted sync server for Obsidian vaults stored directly as plain
 
 > **Back up your vault first:** before pointing PlainSync at an existing Obsidian vault folder for the first time, make a complete backup copy of your vault.
 
-## Quick start (2 minutes)
+## Quick start for native binaries
+
+Download the binary for your platform and verify its SHA-256 against `SHA256SUMS` from the same release. Linux x86-64 and ARM64 builds use glibc (Debian 12 or a compatible distribution). Windows x86-64 and macOS ARM64 binaries are attached when the release runner has the corresponding toolchain. On Linux or macOS, make the downloaded file executable before running it. [GitHub Releases](https://github.com/leftdima/plainsync/releases)
+
+Run these commands from the directory where you want to keep `config.toml` and the SQLite database. Use the downloaded executable's filename or place it on your PATH as `plainsync` (`plainsync.exe` on Windows).
+
+```sh
+plainsync init --web-ui-addr 127.0.0.1:8788
+plainsync vault add main "/path/to/your/vault"
+plainsync vault list
+plainsync serve
+```
+
+- `init` defaults to `./config.toml`, API address `0.0.0.0:8787`, and DB path `./plainsync.db`. Use `--force` to replace an existing config.
+- `vault add` takes an existing directory. It can create the config on first use and accepts `--max-mb` (MiB), `--trash-days`, and repeatable `--ignore` overrides. Restart the server after adding a vault.
+- You can omit `--web-ui-addr` to leave the administration page disabled. When enabled, open `http://127.0.0.1:8788` on the host running the server. The page shows active vaults and devices, issues and revokes device tokens, and saves new vaults to the configuration. Keep this port local to the host and point reverse proxies or tunnels at the sync API port.
+- From another terminal, run `plainsync token new --vault main --device phone --local-url auto --qr`. The import URI is printed on stdout and the QR code on stderr. The detected LAN IPv4 address uses the API port. Phones need an API listener that is reachable over the LAN.
+- Run `plainsync self-update --check` to check for a newer version and `plainsync self-update` to verify and install it. Restart a running server to use the new executable. Docker installations update through Docker Compose.
+
+## Quick start with Docker Compose
 
 1. Copy the example config and compose files:
    ```bash
@@ -98,7 +117,9 @@ PlainSync checks `protocol_version` on `/api/v1/info`. Releases sharing the same
 
 | Server (`plainsync`) | Plugin (`plainsync-obsidian`) | Protocol | Notes |
 | --- | --- | --- | --- |
-| `0.1.x` – `0.3.x` | `0.1.x` – `0.3.x` | `v1` (`/api/v1/`) | Compatible in both directions—update server and plugin independently. Plugin `0.3.2+` (Keychain token storage, typing-idle debounce, mobile toast/progress UI, built-in ignores) and server `0.3.x` (streaming `GET` + HTTP `Range`, per-vault overrides, SQLite token hot-reload) recommended. |
+| `0.1.x` – `0.4.x` | `0.1.x` – `0.3.x` | `v1` (`/api/v1/`) | Compatible in both directions—update server and plugin independently. Plugin `0.3.2+` (Keychain token storage, typing-idle debounce, mobile toast/progress UI, built-in ignores) and server `0.4.x` (native CLI, local administration page, and verified updates) recommended. |
+
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
 
 ## License
 

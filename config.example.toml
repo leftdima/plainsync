@@ -4,6 +4,9 @@
 # Address and port to bind HTTP server.
 listen_addr = "127.0.0.1:8787"
 
+# Optional local administration page. Use a loopback address and a separate port.
+# web_ui_addr = "127.0.0.1:8788"
+
 # Path to SQLite metadata database (WAL mode).
 db_path = "/var/lib/plainsync/plainsync.db"
 

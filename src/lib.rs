@@ -1,9 +1,12 @@
 pub mod api;
 pub mod auth;
 pub mod config;
+pub mod config_edit;
 pub mod db;
 pub mod paths;
 pub mod scanner;
+pub mod self_update;
 pub mod storage;
 pub mod token;
 pub mod watcher;
+pub mod web_ui;

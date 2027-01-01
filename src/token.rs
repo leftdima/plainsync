@@ -118,3 +118,19 @@ pub fn generate_device_token(
         token_sha256,
     })
 }
+
+/// Selects the IPv4 source address without sending any UDP packets.
+pub fn lan_url(listen_addr: std::net::SocketAddr) -> Result<String, String> {
+    let detect = || -> std::io::Result<std::net::SocketAddr> {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        socket.connect("192.0.2.1:80")?;
+        socket.local_addr()
+    };
+    let addr = detect().map_err(|e| format!("cannot detect a LAN IPv4 address: {e}"))?;
+    Ok(format!("http://{}:{}", addr.ip(), listen_addr.port()))
+}
+
+pub fn import_qr(uri: &str) -> Result<qrcode::QrCode, String> {
+    qrcode::QrCode::with_error_correction_level(uri, qrcode::EcLevel::L)
+        .map_err(|e| format!("cannot make an import QR code: {e}"))
+}
