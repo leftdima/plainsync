@@ -2,6 +2,10 @@
 
 All notable changes to PlainSync Server are documented here in plain language.
 
+## v0.4.2 — 2027-01-01
+
+- Fixed a startup crash (`0xC0000005`) in the Windows x86_64 executable by building it with `llvm-mingw` (`x86_64-pc-windows-gnullvm` / UCRT) instead of legacy MinGW/GNU `ld`.
+
 ## v0.4.1 — 2027-01-01
 
 - Added prebuilt Windows x86_64 executable (`plainsync-windows-x86_64.exe`) to GitHub Releases alongside Linux binaries and `SHA256SUMS`.

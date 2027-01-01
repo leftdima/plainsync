@@ -1,11 +1,12 @@
 # PlainSync Server
 
-Lightweight self-hosted sync server for Obsidian vaults stored directly as plain files on disk.
+Lightweight self-hosted sync server for Obsidian vaults and other folders stored directly as plain files on disk.
 
 - **Direct folder truth:** notes and attachments stay ordinary files on disk so scripts, editors, and backups work directly on the vault folder.
 - **Short REST API (`/api/v1/`):** built for mobile sleep/wake reliability and Cloudflare Tunnel's 100-second timeout.
 - **Compact multi-arch Docker image:** `linux/amd64` and `linux/arm64` (4K and 16K memory page compatible, e.g. Raspberry Pi 4/5 and Asahi Linux), distroless runtime, bundled SQLite WAL.
 - **Obsidian client plugin:** [PlainSync for Obsidian](https://github.com/leftdima/plainsync-obsidian) (desktop & mobile).
+- Sync music, photos, documents, and other folders on Android with [PlainSync for Android](https://github.com/leftdima/plainsync-android).
 
 > **Back up your vault first:** before pointing PlainSync at an existing Obsidian vault folder for the first time, make a complete backup copy of your vault.
 
@@ -113,11 +114,12 @@ If `--config` and `PLAINSYNC_CONFIG` are omitted, PlainSync checks `./config.tom
 
 ## Version compatibility
 
-PlainSync checks `protocol_version` on `/api/v1/info`. Releases sharing the same protocol version are backwards-compatible—you do **not** need to update the server and Obsidian plugin at the same time unless noted below.
+PlainSync clients check `protocol_version` on `/api/v1/info`. You can update the server and clients independently within the ranges below.
 
-| Server (`plainsync`) | Plugin (`plainsync-obsidian`) | Protocol | Notes |
+| Server (`plainsync`) | Client | Protocol | Notes |
 | --- | --- | --- | --- |
-| `0.1.x` – `0.4.x` | `0.1.x` – `0.3.x` | `v1` (`/api/v1/`) | Compatible in both directions—update server and plugin independently. Plugin `0.3.2+` (Keychain token storage, typing-idle debounce, mobile toast/progress UI, built-in ignores) and server `0.4.x` (native CLI, local administration page, and verified updates) recommended. |
+| `0.1.x` – `0.4.x` | PlainSync for Obsidian `0.1.x` – `0.3.x` | `v1` (`/api/v1/`) | Plugin `0.3.2+` (Keychain token storage, typing-idle debounce, mobile toast/progress UI, built-in ignores) and server `0.4.x` (native CLI, local administration page, and verified updates) recommended. |
+| `0.3.x` – `0.4.x` | PlainSync for Android `0.1.x` | `v1` (`/api/v1/`) | Server `0.4.x` recommended for resumable downloads via HTTP `Range` and QR setup. |
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
 
