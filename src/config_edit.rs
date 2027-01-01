@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
-use toml_edit::{ArrayOfTables, DocumentMut, Item};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, TableLike, Value};
 
 use crate::config::Config;
 
@@ -22,6 +22,15 @@ pub struct VaultSpec {
     pub max_file_size_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trash_ttl_days: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultSettings {
+    pub max_file_size_bytes: Option<u64>,
+    pub trash_ttl_days: Option<u64>,
+    #[serde(default)]
+    pub ignore: Vec<String>,
 }
 
 fn minimal_config(listen_addr: &str, web_ui_addr: Option<&str>, db_path: &Path) -> String {
@@ -57,12 +66,7 @@ pub fn add_vault(path: &Path, mut vault: VaultSpec) -> Result<(), String> {
         ),
         Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
     };
-    let mut doc = content.parse::<DocumentMut>().map_err(|e| {
-        format!(
-            "invalid TOML config at byte {}",
-            e.span().map_or(0, |s| s.start)
-        )
-    })?;
+    let mut doc = parse_document(&content)?;
 
     vault.path = std::path::absolute(&vault.path)
         .map_err(|e| format!("invalid vault path {}: {e}", vault.path.display()))?;
@@ -84,6 +88,111 @@ pub fn add_vault(path: &Path, mut vault: VaultSpec) -> Result<(), String> {
     let content = doc.to_string();
     Config::parse(&content)?;
     save(&path, &content, exists)
+}
+
+pub fn vault_settings(path: &Path, id: &str) -> Result<VaultSettings, String> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
+    let doc = parse_document(&content)?;
+    let (vaults, index) = find_vault(&doc, id)?;
+    let table = vaults
+        .get(index)
+        .and_then(Item::as_table_like)
+        .ok_or("invalid vault entry")?;
+    let integer = |name| {
+        table
+            .get(name)
+            .and_then(Item::as_integer)
+            .map(|n| u64::try_from(n).map_err(|_| format!("{name} must be nonnegative")))
+            .transpose()
+    };
+    let ignore = table
+        .get("ignore")
+        .and_then(Item::as_array)
+        .into_iter()
+        .flatten()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("invalid ignore pattern")
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(VaultSettings {
+        max_file_size_bytes: integer("max_file_size_bytes")?,
+        trash_ttl_days: integer("trash_ttl_days")?,
+        ignore,
+    })
+}
+
+pub fn change_vault(path: &Path, id: &str, settings: Option<VaultSettings>) -> Result<(), String> {
+    let (path, _lock) = lock_config(path)?;
+    let content = fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
+    let mut doc = parse_document(&content)?;
+    let (_, index) = find_vault(&doc, id)?;
+    let vaults = &mut doc["vaults"];
+
+    if let Some(settings) = settings {
+        let table = vaults
+            .get_mut(index)
+            .and_then(Item::as_table_like_mut)
+            .ok_or("invalid vault entry")?;
+        for (name, size) in [
+            ("max_file_size_bytes", settings.max_file_size_bytes),
+            ("trash_ttl_days", settings.trash_ttl_days),
+        ] {
+            let value = size
+                .map(i64::try_from)
+                .transpose()
+                .map_err(|_| format!("{name} is too large"))?;
+            set_setting(table, name, value.map(Value::from));
+        }
+        let ignore = (!settings.ignore.is_empty())
+            .then(|| Value::Array(settings.ignore.into_iter().collect::<Array>()));
+        set_setting(table, "ignore", ignore);
+    } else if let Some(tables) = vaults.as_array_of_tables_mut() {
+        tables.remove(index);
+        if tables.is_empty() {
+            doc.remove("vaults");
+        }
+    } else if let Some(array) = vaults.as_array_mut() {
+        array.remove(index);
+    }
+
+    let content = doc.to_string();
+    Config::parse(&content)?;
+    save(&path, &content, true)
+}
+
+fn set_setting(table: &mut dyn TableLike, name: &str, value: Option<Value>) {
+    if let Some(mut value) = value {
+        if let Some(previous) = table.get(name).and_then(Item::as_value) {
+            *value.decor_mut() = previous.decor().clone();
+        }
+        table.insert(name, Item::Value(value));
+    } else {
+        table.remove(name);
+    }
+}
+
+fn find_vault<'a>(doc: &'a DocumentMut, id: &str) -> Result<(&'a Item, usize), String> {
+    let found = doc.get("vaults").and_then(|vaults| {
+        (0..)
+            .map_while(|index| vaults.get(index).map(|vault| (index, vault)))
+            .find(|(_, vault)| vault.get("id").and_then(Item::as_str) == Some(id))
+            .map(|(index, _)| (vaults, index))
+    });
+    found.ok_or_else(|| format!("unknown vault {id:?}"))
+}
+
+fn parse_document(content: &str) -> Result<DocumentMut, String> {
+    content.parse().map_err(|e: toml_edit::TomlError| {
+        format!(
+            "invalid TOML config at byte {}",
+            e.span().map_or(0, |s| s.start)
+        )
+    })
 }
 
 fn lock_config(path: &Path) -> Result<(PathBuf, File), String> {

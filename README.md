@@ -29,6 +29,8 @@ Download the binary for your platform and verify its SHA-256 against `SHA256SUMS
 
 Use `serve --background --config PATH` to start in the background immediately on Windows. Background processes resolve relative paths from the configuration folder and append to `plainsync.log` there. When starting in the background, use absolute paths in an existing configuration if you previously ran it from a different working directory.
 
+Use **Keep running in the background** on the local administration page to switch an already running Windows server to background mode. It keeps the current configuration and working directory. After the page confirms the switch, you can close the console. **Start with Windows** controls startup at the next sign-in.
+
 ### Command-line setup
 
 Run these commands from the directory where you want to keep `config.toml` and the SQLite database. Use the downloaded executable's filename or place it on your PATH as `plainsync` (`plainsync.exe` on Windows).
@@ -42,7 +44,8 @@ plainsync serve
 
 - `init` defaults to `./config.toml`, API address `0.0.0.0:8787`, and DB path `./plainsync.db`. Use `--force` to replace an existing config.
 - `vault add` takes an existing directory. It can create the config on first use and accepts `--max-mb` (MiB), `--trash-days`, and repeatable `--ignore` overrides. Restart the server after adding a vault.
-- You can omit `--web-ui-addr` to leave the administration page disabled when starting with `serve`. When enabled, open `http://127.0.0.1:8788` on the host running the server. The page shows active vaults and devices, issues and revokes device tokens, and restarts the server after saving a new vault. Keep this port local to the host and point reverse proxies or tunnels at the sync API port.
+- You can omit `--web-ui-addr` to leave the administration page disabled when starting with `serve`. When enabled, open `http://127.0.0.1:8788` on the server host. Keep this port local and point reverse proxies or tunnels at the sync API port.
+- The administration page issues and revokes device tokens and lets you add, edit, and remove vaults. Edit settings to set a vault’s file size limit, trash retention, or extra ignore patterns. A vault’s ID and folder path identify its existing sync history and are fixed in the editor. Removing a vault preserves its files and history. Use **Reload configuration** to apply manual TOML edits. PlainSync validates the file and restarts to apply changes.
 - From another terminal, run `plainsync token new --vault main --device phone --local-url auto --qr`. The import URI is printed on stdout and the QR code on stderr. The detected LAN IPv4 address uses the API port. Phones need an API listener that is reachable over the LAN.
 - Run `plainsync self-update --check` to check for a newer version and `plainsync self-update` to verify and install it. Restart a running server to use the new executable. Docker installations update through Docker Compose.
 

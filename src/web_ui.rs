@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::uri::Authority;
@@ -15,7 +16,8 @@ use tokio::sync::watch;
 
 use crate::api::AppState;
 use crate::autostart;
-use crate::config_edit::{VaultSpec, add_vault};
+use crate::config::Config;
+use crate::config_edit::{VaultSettings, VaultSpec, add_vault, change_vault, vault_settings};
 use crate::token::{generate_device_token, import_qr, lan_url};
 
 #[derive(Clone)]
@@ -24,16 +26,31 @@ struct WebState {
     config_path: Arc<PathBuf>,
     local_url: Option<String>,
     vault_directory: Option<PathBuf>,
-    restart: watch::Sender<bool>,
+    started_at: Arc<str>,
+    can_detach: bool,
+    restart: watch::Sender<Option<Restart>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restart {
+    Reload,
+    Background,
 }
 
 pub fn router(
     server: Arc<AppState>,
     config_path: PathBuf,
     vault_directory: Option<PathBuf>,
-    restart: watch::Sender<bool>,
+    can_detach: bool,
+    restart: watch::Sender<Option<Restart>>,
 ) -> Router {
     let local_url = lan_url(server.config().listen_addr).ok();
+    let started_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .to_string()
+        .into();
     Router::new()
         .route("/", get(|| async { Html(include_str!("web_ui.html")) }))
         .route("/api/status", get(status))
@@ -41,6 +58,11 @@ pub fn router(
         .route("/api/devices", post(new_device))
         .route("/api/devices/revoke", post(revoke_device))
         .route("/api/vaults", post(new_vault))
+        .route("/api/vaults/settings", post(read_vault_settings))
+        .route("/api/vaults/edit", post(edit_vault))
+        .route("/api/vaults/remove", post(remove_vault))
+        .route("/api/reload", post(reload))
+        .route("/api/background", post(background))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn(local_only))
         .with_state(WebState {
@@ -48,6 +70,8 @@ pub fn router(
             config_path: Arc::new(config_path),
             local_url,
             vault_directory,
+            started_at,
+            can_detach,
             restart,
         })
 }
@@ -154,6 +178,8 @@ async fn status(State(state): State<WebState>) -> Response {
             "vault_directory": state.vault_directory.as_ref()
                 .map(|path| display_path(&path.to_string_lossy()).into_owned()),
             "windows_autostart": cfg!(windows),
+            "can_detach": state.can_detach,
+            "started_at": state.started_at.as_ref(),
             "vaults": vaults,
         }))
     })
@@ -222,10 +248,100 @@ async fn revoke_device(
 async fn new_vault(State(state): State<WebState>, Json(vault): Json<VaultSpec>) -> Response {
     work(StatusCode::BAD_REQUEST, move || {
         add_vault(&state.config_path, vault)?;
-        state.restart.send_replace(true);
-        Ok(json!({ "message": "Vault saved. Restarting PlainSync…" }))
+        Ok(request_restart(
+            &state,
+            Restart::Reload,
+            "Vault saved. Restarting PlainSync…",
+        ))
     })
     .await
+}
+
+#[derive(Deserialize)]
+struct VaultId {
+    id: String,
+}
+
+async fn read_vault_settings(
+    State(state): State<WebState>,
+    Json(vault): Json<VaultId>,
+) -> Response {
+    work(StatusCode::BAD_REQUEST, move || {
+        Ok(json!(vault_settings(&state.config_path, &vault.id)?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct EditVault {
+    id: String,
+    settings: VaultSettings,
+}
+
+async fn edit_vault(State(state): State<WebState>, Json(vault): Json<EditVault>) -> Response {
+    work(StatusCode::BAD_REQUEST, move || {
+        change_vault(&state.config_path, &vault.id, Some(vault.settings))?;
+        Ok(request_restart(
+            &state,
+            Restart::Reload,
+            "Vault saved. Restarting PlainSync…",
+        ))
+    })
+    .await
+}
+
+async fn remove_vault(State(state): State<WebState>, Json(vault): Json<VaultId>) -> Response {
+    work(StatusCode::BAD_REQUEST, move || {
+        change_vault(&state.config_path, &vault.id, None)?;
+        Ok(request_restart(
+            &state,
+            Restart::Reload,
+            "Vault removed. Restarting PlainSync…",
+        ))
+    })
+    .await
+}
+
+async fn reload(State(state): State<WebState>, Json(_): Json<Value>) -> Response {
+    work(StatusCode::BAD_REQUEST, move || {
+        Config::load(&state.config_path)?;
+        Ok(request_restart(
+            &state,
+            Restart::Reload,
+            "Reloading configuration…",
+        ))
+    })
+    .await
+}
+
+async fn background(State(state): State<WebState>, Json(_): Json<Value>) -> Response {
+    work(StatusCode::BAD_REQUEST, move || {
+        if !state.can_detach {
+            return Err(
+                "Background handoff is available for a foreground server on Windows only".into(),
+            );
+        }
+        Config::load(&state.config_path)?;
+        autostart::open_background_log(&state.config_path)?;
+        Ok(request_restart(
+            &state,
+            Restart::Background,
+            "Switching PlainSync to the background…",
+        ))
+    })
+    .await
+}
+
+fn request_restart(state: &WebState, restart: Restart, message: &str) -> Value {
+    // A config edit already in flight must not cancel a requested background handoff.
+    state.restart.send_if_modified(|pending| {
+        if *pending == Some(Restart::Background) || *pending == Some(restart) {
+            return false;
+        }
+        *pending = Some(restart);
+        true
+    });
+    json!({ "message": message, "started_at": state.started_at.as_ref() })
 }
 
 #[derive(Deserialize)]

@@ -2,6 +2,12 @@
 
 All notable changes to PlainSync Server are documented here in plain language.
 
+## v0.6.1 — 2027-01-01
+
+- Keep a running Windows server in the background from the local administration page. It logs to `plainsync.log` beside the configuration.
+- Edit a vault’s file size limit, trash retention, and ignore patterns, or remove the vault while keeping its files.
+- Reload a configuration edited by hand from the administration page. PlainSync checks it before restarting.
+
 ## v0.6.0 — 2027-01-01
 
 - Double-click the Windows executable or run PlainSync without arguments to create a configuration and open the local administration page.

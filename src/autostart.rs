@@ -1,4 +1,15 @@
+use std::fs::File;
 use std::path::Path;
+
+pub fn open_background_log(config: &Path) -> Result<File, String> {
+    let directory = config.parent().ok_or("config has no parent directory")?;
+    let path = directory.join("plainsync.log");
+    File::options()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))
+}
 
 pub fn configure(enabled: Option<bool>, config_path: &Path) -> Result<bool, String> {
     #[cfg(windows)]

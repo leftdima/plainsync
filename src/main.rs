@@ -19,7 +19,8 @@ use plainsync::scanner::scan_vault;
 use plainsync::storage::cleanup_expired_trash;
 use plainsync::token::{generate_device_token, import_qr, lan_url};
 use plainsync::watcher::BackgroundHandle;
-use plainsync::{autostart, self_update, web_ui};
+use plainsync::web_ui::{self, Restart};
+use plainsync::{autostart, self_update};
 
 #[derive(Parser)]
 #[command(
@@ -174,7 +175,6 @@ enum TokenAction {
 const DEFAULT_WORKER_THREADS: usize = 2;
 const DEFAULT_WEB_UI_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8788);
 const RESTART_ENV: &str = "PLAINSYNC_RESTARTED";
-#[cfg(windows)]
 const BACKGROUND_ENV: &str = "PLAINSYNC_DETACHED";
 
 fn main() -> ExitCode {
@@ -350,10 +350,17 @@ fn run_serve(config: Option<PathBuf>, background: bool, quick_start: bool) -> Re
     let rt = build_runtime(resolve_max_blocking_threads(config.max_blocking_threads)?)?;
     let open_ui = quick_start && !restarting;
     let vault_directory = quick_start.then(|| exe_dir.to_path_buf());
-    let restart = rt.block_on(run_server(config, config_path, vault_directory, open_ui))?;
+    let can_detach = cfg!(windows) && std::env::var_os(BACKGROUND_ENV).is_none();
+    let restart = rt.block_on(run_server(
+        config,
+        &config_path,
+        vault_directory,
+        open_ui,
+        can_detach,
+    ))?;
     drop(rt);
-    if restart {
-        restart_server(&exe)?;
+    if let Some(restart) = restart {
+        restart_server(&exe, &config_path, restart)?;
     }
     Ok(())
 }
@@ -409,21 +416,22 @@ fn lock_server(db_path: &Path, restarting: bool) -> Result<Option<File>, String>
 fn start_in_background(exe: &Path, config: &Path) -> Result<(), String> {
     let config = std::path::absolute(config).map_err(|e| format!("config path: {e}"))?;
     let directory = config.parent().ok_or("config has no parent directory")?;
-    let log_path = directory.join("plainsync.log");
-    let log = File::options()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .map_err(|e| format!("failed to open {}: {e}", log_path.display()))?;
-    let stderr = log
-        .try_clone()
-        .map_err(|e| format!("failed to open log for stderr: {e}"))?;
     let mut command = Command::new(exe);
-    detach(&mut command);
     command
         .args(["serve", "--background", "--config"])
         .arg(&config)
-        .current_dir(directory)
+        .current_dir(directory);
+    spawn_background(&mut command, &config)
+}
+
+#[cfg(windows)]
+fn spawn_background(command: &mut Command, config: &Path) -> Result<(), String> {
+    let log = autostart::open_background_log(config)?;
+    let stderr = log
+        .try_clone()
+        .map_err(|e| format!("failed to open log for stderr: {e}"))?;
+    detach(command);
+    command
         .env(BACKGROUND_ENV, "1")
         .stdin(Stdio::null())
         .stdout(log)
@@ -441,11 +449,17 @@ fn detach(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
 }
 
-fn restart_server(exe: &Path) -> Result<(), String> {
+fn restart_server(exe: &Path, config_path: &Path, restart: Restart) -> Result<(), String> {
     let mut command = Command::new(exe);
     command
         .args(std::env::args_os().skip(1))
         .env(RESTART_ENV, "1");
+    #[cfg(windows)]
+    if restart == Restart::Background {
+        return spawn_background(&mut command, config_path);
+    }
+    #[cfg(not(windows))]
+    let _ = (config_path, restart);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -682,10 +696,11 @@ async fn run_rescan(
 
 async fn run_server(
     config: Config,
-    config_path: PathBuf,
+    config_path: &Path,
     vault_directory: Option<PathBuf>,
     open_ui: bool,
-) -> Result<bool, String> {
+    can_detach: bool,
+) -> Result<Option<Restart>, String> {
     let db = Arc::new(Database::open(&config.db_path)?);
 
     let mut vault_ids: Vec<String> = config.vaults.keys().cloned().collect();
@@ -744,7 +759,7 @@ async fn run_server(
         .map_err(|e| format!("failed to bind {listen_addr}: {e}"))?;
     tracing::info!(%listen_addr, "plainsync listening");
 
-    let (restart_tx, restart_rx) = watch::channel(false);
+    let (restart_tx, restart_rx) = watch::channel(None);
     let web_ui = if let Some(addr) = state.config().web_ui_addr {
         let listener = TcpListener::bind(addr)
             .await
@@ -760,8 +775,9 @@ async fn run_server(
             listener,
             web_ui::router(
                 state.clone(),
-                config_path,
+                config_path.to_path_buf(),
                 vault_directory,
+                can_detach,
                 restart_tx.clone(),
             ),
             state.subscribe_shutdown(),
@@ -781,7 +797,7 @@ async fn run_server(
     .with_graceful_shutdown(async move {
         tokio::select! {
             () = shutdown_signal() => {}
-            _ = restart_signal.wait_for(|restart| *restart) => {}
+            _ = restart_signal.wait_for(Option::is_some) => {}
         }
         let _ = shutdown_tx.send(true);
     });

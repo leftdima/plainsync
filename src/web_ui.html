@@ -9,7 +9,7 @@
   section { border-block-start: 1px solid GrayText; margin-top: 1.5rem; }
   form { display: grid; gap: .7rem; max-width: 32rem; }
   label { display: grid; gap: .15rem; }
-  input, select, button { font: inherit; padding: .3rem .55rem; }
+  input, textarea, select, button { font: inherit; padding: .3rem .55rem; }
   button { justify-self: start; cursor: pointer; }
   li { margin-block: .4rem; overflow-wrap: anywhere; }
   li button { margin-inline-start: .5rem; }
@@ -20,11 +20,13 @@
 <p id="server"></p>
 <p id="network-note"></p>
 <p id="status" role="status"></p>
+<button id="reload" type="button">Reload configuration</button>
 <section id="autostart" hidden>
   <h2>Start with Windows</h2>
   <p id="autostart-status" role="status"></p>
   <button id="autostart-on" type="button" disabled>Enable</button>
   <button id="autostart-off" type="button" disabled>Disable</button>
+  <button id="background" type="button" hidden>Keep running in the background</button>
 </section>
 <section>
   <h2>Vaults and devices</h2>
@@ -48,12 +50,15 @@
   </div>
 </section>
 <section>
-  <h2>Add a vault</h2>
+  <h2 id="vault-heading">Add a vault</h2>
   <form id="vault-form">
     <label>Vault ID <input name="id" required></label>
     <label>Vault directory on this computer <input name="path" required></label>
-    <label>Max file size (MB) <input name="max_mb" type="number" min="1" step="1" placeholder="Server default"></label>
+    <label>Max file size (MB) <input name="max_mb" type="number" min="0" step="any" placeholder="Server default"></label>
+    <label>Trash retention (days) <input name="trash_days" type="number" min="0" step="1" placeholder="Server default"></label>
+    <label>Additional ignore patterns (one per line) <textarea name="ignore" rows="3"></textarea></label>
     <button>Save and restart</button>
+    <button id="vault-cancel" type="button" hidden>Cancel edit</button>
   </form>
 </section>
 <script>
@@ -63,6 +68,9 @@
   const vaultForm = byId('vault-form');
   const status = byId('status');
   let qrUrl;
+  let editing = false;
+  let restarting = false;
+  let vaultDirectory = '';
 
   async function request(path, data) {
     const response = await fetch(path, data === undefined ? {} : {
@@ -89,8 +97,10 @@
     vaultSelect.replaceChildren();
     if (prefill) {
       deviceForm.elements.local_url.value = data.local_url || '';
-      vaultForm.elements.path.value = data.vault_directory || '';
+      vaultDirectory = data.vault_directory || '';
+      if (!editing) vaultForm.elements.path.value = vaultDirectory;
     }
+    byId('background').hidden = !data.can_detach;
     const list = byId('vaults');
     list.replaceChildren();
     deviceForm.querySelector('button').disabled = data.vaults.length === 0;
@@ -101,6 +111,34 @@
       title.textContent = vault.id;
       const details = document.createElement('p');
       details.textContent = vault.path + ' · ' + vault.live_files + ' files · Sequence ' + vault.seq;
+      const actions = document.createElement('p');
+      const edit = document.createElement('button');
+      edit.textContent = 'Edit settings';
+      edit.onclick = async () => {
+        if (restarting) return;
+        try {
+          const settings = await request('/api/vaults/settings', { id: vault.id });
+          editing = true;
+          byId('vault-heading').textContent = 'Edit vault settings';
+          byId('vault-cancel').hidden = false;
+          vaultForm.elements.id.value = vault.id;
+          vaultForm.elements.path.value = vault.path;
+          vaultForm.elements.id.readOnly = vaultForm.elements.path.readOnly = true;
+          vaultForm.elements.max_mb.value = settings.max_file_size_bytes === null
+            ? '' : settings.max_file_size_bytes / (1024 * 1024);
+          vaultForm.elements.trash_days.value = settings.trash_ttl_days ?? '';
+          vaultForm.elements.ignore.value = settings.ignore.join('\n');
+          vaultForm.elements.max_mb.focus();
+        } catch (error) { status.textContent = error.message; }
+      };
+      const remove = document.createElement('button');
+      remove.textContent = 'Remove vault';
+      remove.onclick = () => {
+        if (!restarting && confirm(
+          'Remove ' + vault.id + ' from PlainSync? Files stay in ' + vault.path + '.'
+        )) restart('/api/vaults/remove', { id: vault.id }, 'Vault removed.');
+      };
+      actions.append(edit, ' ', remove);
       const devices = document.createElement('ul');
       for (const device of vault.devices) {
         const row = document.createElement('li');
@@ -119,7 +157,7 @@
         row.append(button);
         devices.append(row);
       }
-      list.append(title, details, devices);
+      list.append(title, details, actions, devices);
     }
     if (data.vaults.some((vault) => vault.id === selected)) vaultSelect.value = selected;
     return data;
@@ -168,32 +206,64 @@
     }
   };
 
-  vaultForm.onsubmit = async (event) => {
+  function resetVaultForm() {
+    editing = false;
+    byId('vault-heading').textContent = 'Add a vault';
+    byId('vault-cancel').hidden = true;
+    vaultForm.reset();
+    vaultForm.elements.id.readOnly = vaultForm.elements.path.readOnly = false;
+    vaultForm.elements.path.value = vaultDirectory;
+  }
+
+  byId('vault-cancel').onclick = resetVaultForm;
+
+  vaultForm.onsubmit = (event) => {
     event.preventDefault();
-    const { id, path, max_mb } = Object.fromEntries(new FormData(vaultForm));
+    const { id, path, max_mb, trash_days, ignore } = Object.fromEntries(new FormData(vaultForm));
     const size = max_mb ? Number(max_mb) * 1024 * 1024 : null;
-    if (size !== null && !Number.isSafeInteger(size)) {
-      status.textContent = 'Max file size is too large.';
+    const days = trash_days ? Number(trash_days) : null;
+    if (size !== null && (!Number.isSafeInteger(size) || size <= 0)) {
+      status.textContent = 'Enter a positive file size that converts to a whole number of bytes.';
       return;
     }
-    const button = vaultForm.querySelector('button');
-    button.disabled = true;
+    if (days !== null && !Number.isSafeInteger(days)) {
+      status.textContent = 'Trash retention is too large.';
+      return;
+    }
+    const settings = {
+      max_file_size_bytes: size, trash_ttl_days: days, ignore: ignore.split('\n').filter(Boolean),
+    };
+    if (editing) restart('/api/vaults/edit', { id, settings }, 'Vault settings saved.');
+    else restart('/api/vaults', { id, path, ...settings }, 'Vault added.');
+  };
+
+  async function restart(endpoint, data, done) {
+    if (restarting) return;
+    restarting = true;
+    const buttons = [vaultForm.querySelector('button'), byId('reload'), byId('background')];
+    buttons.forEach((button) => { button.disabled = true; });
     try {
-      const result = await request('/api/vaults', { id, path, max_file_size_bytes: size });
+      const result = await request(endpoint, data);
       status.textContent = result.message;
-      vaultForm.reset();
+      resetVaultForm();
       for (let attempt = 0; attempt < 30; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 1000));
-        const server = await refresh(true).catch(() => null);
-        if (server?.vaults.some((vault) => vault.id === id)) {
-          status.textContent = 'Vault saved and PlainSync restarted.';
+        const server = await refresh().catch(() => null);
+        if (server && server.started_at !== result.started_at) {
+          status.textContent = done;
           return;
         }
       }
-      status.textContent = 'Vault saved. Refresh this page when PlainSync is ready.';
+      status.textContent = 'PlainSync has not returned at this address yet. Check the configured Web UI address and the server log.';
     } catch (error) { status.textContent = error.message; }
-    finally { button.disabled = false; }
-  };
+    finally {
+      restarting = false;
+      buttons.forEach((button) => { button.disabled = false; });
+    }
+  }
+
+  byId('reload').onclick = () => restart('/api/reload', {}, 'Configuration reloaded.');
+  byId('background').onclick = () => restart('/api/background', {}, 'PlainSync is running in the background.');
 
   async function updateAutostart(data) {
     const on = byId('autostart-on');

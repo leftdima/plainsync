@@ -124,6 +124,17 @@ fn saving_a_vault_restarts_the_running_server_in_place() {
     wait_for_vaults(admin, 1);
     assert!(server.0.try_wait().unwrap().is_none());
     assert!(dir.path().join("state/db.lock").is_file());
+
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(&config, "invalid toml").unwrap();
+    let response = request(admin, "/api/reload", "{}").unwrap();
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    wait_for_vaults(admin, 1);
+    fs::write(&config, original.split("[[vaults]]").next().unwrap()).unwrap();
+    let response = request(admin, "/api/reload", "{}").unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    wait_for_vaults(admin, 0);
+    assert!(vault.join("note.md").is_file());
 }
 
 fn parse_import(uri: &str) -> ImportPayload {
@@ -353,11 +364,12 @@ async fn web_ui_registers_and_revokes_devices_and_saves_vaults() {
     let db = Arc::new(Database::open(&config.db_path).unwrap());
     db.ensure_vault("main").unwrap();
     let state = Arc::new(AppState::new(config, db).unwrap());
-    let (restart_tx, restart_rx) = tokio::sync::watch::channel(false);
+    let (restart_tx, restart_rx) = tokio::sync::watch::channel(None);
     let app = plainsync::web_ui::router(
         state.clone(),
         path.clone(),
         Some(dir.to_path_buf()),
+        false,
         restart_tx,
     );
     let sync_api = plainsync::api::router(state);
@@ -445,7 +457,10 @@ async fn web_ui_registers_and_revokes_devices_and_saves_vaults() {
     let (code, body) = web_request(&app, "/api/vaults", local, origin, Some(&vault)).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     assert!(body.contains("Restarting PlainSync"));
-    assert!(*restart_rx.borrow());
+    assert_eq!(
+        *restart_rx.borrow(),
+        Some(plainsync::web_ui::Restart::Reload)
+    );
     assert_eq!(
         Config::load(&path).unwrap().vaults["work"].max_file_size_bytes,
         5 * 1024 * 1024
@@ -458,4 +473,124 @@ async fn web_ui_registers_and_revokes_devices_and_saves_vaults() {
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn web_ui_edits_and_removes_vault_settings_without_touching_files_or_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes");
+    fs::create_dir(&notes).unwrap();
+    fs::write(notes.join("keep.md"), "keep").unwrap();
+    let path = dir.path().join("config.toml");
+    let table = format!(
+        "id = 'notes'\npath = {}\nmax_file_size_bytes = 9000\n",
+        toml::Value::String(notes.to_string_lossy().into_owned())
+    );
+    let escaped_notes = toml::Value::String(notes.to_string_lossy().into_owned());
+    for vaults in [
+        format!("[[vaults]]\n{table}"),
+        format!(
+            "vaults = [{{ id = 'notes', path = {escaped_notes}, max_file_size_bytes = 9000 }}]"
+        ),
+    ] {
+        fs::write(
+            &path,
+            format!(
+                "# keep this comment\ndb_path = '{}'\n{vaults}",
+                dir.path().join("db").display()
+            ),
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        let db = Arc::new(Database::open(&config.db_path).unwrap());
+        let before = db.ensure_vault("notes").unwrap();
+        let state = Arc::new(AppState::new(config, db.clone()).unwrap());
+        let (restart_tx, restart_rx) = tokio::sync::watch::channel(None);
+        let app = plainsync::web_ui::router(state, path.clone(), None, false, restart_tx);
+        let local = "127.0.0.1:8788";
+        let origin = Some(("origin", "http://127.0.0.1:8788"));
+        let id = json!({"id": "notes"});
+        let (code, body) =
+            web_request(&app, "/api/vaults/settings", local, origin, Some(&id)).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["max_file_size_bytes"],
+            9000
+        );
+
+        let settings = json!({"id": "notes", "settings": {"max_file_size_bytes": null, "trash_ttl_days": 0, "ignore": ["*.bak"]}});
+        let (code, body) =
+            web_request(&app, "/api/vaults/edit", local, origin, Some(&settings)).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.vaults["notes"].max_file_size_bytes,
+            config.max_file_size_bytes
+        );
+        assert_eq!(config.vaults["notes"].trash_ttl_days, 0);
+        assert!(config.vaults["notes"].ignore.is_ignored("old.bak"));
+        assert_eq!(
+            config.vaults["notes"].root,
+            fs::canonicalize(&notes).unwrap()
+        );
+        assert_eq!(
+            *restart_rx.borrow(),
+            Some(plainsync::web_ui::Restart::Reload)
+        );
+        assert_eq!(
+            web_request(
+                &app,
+                "/api/vaults/remove",
+                local,
+                Some(("origin", "http://evil.example")),
+                Some(&id)
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let (code, body) = web_request(&app, "/api/vaults/remove", local, origin, Some(&id)).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert!(Config::load(&path).unwrap().vaults.is_empty());
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .starts_with("# keep this comment")
+        );
+        assert!(notes.join("keep.md").is_file());
+        assert_eq!(
+            db.vault_info("notes").unwrap().vault_uuid,
+            before.vault_uuid
+        );
+    }
+}
+
+#[tokio::test]
+async fn web_ui_checks_the_log_before_scheduling_a_background_handoff() {
+    use plainsync::web_ui::Restart;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    success(cli(dir.path(), &["init"]).output().unwrap());
+    let config = Config::load(&config_path).unwrap();
+    let db = Arc::new(Database::open(&dir.path().join("plainsync.db")).unwrap());
+    let state = Arc::new(AppState::new(config, db).unwrap());
+    let (restart_tx, restart_rx) = tokio::sync::watch::channel(None);
+    let app = plainsync::web_ui::router(state, config_path, None, true, restart_tx);
+    let local = "127.0.0.1:8788";
+    let origin = Some(("origin", "http://127.0.0.1:8788"));
+    let log = dir.path().join("plainsync.log");
+    fs::create_dir(&log).unwrap();
+    let body = json!({});
+    let (code, _) = web_request(&app, "/api/background", local, origin, Some(&body)).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(*restart_rx.borrow(), None);
+    fs::remove_dir(&log).unwrap();
+    let (code, response) = web_request(&app, "/api/background", local, origin, Some(&body)).await;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    assert!(log.is_file());
+    assert_eq!(*restart_rx.borrow(), Some(Restart::Background));
+    let (code, response) = web_request(&app, "/api/reload", local, origin, Some(&body)).await;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    assert_eq!(*restart_rx.borrow(), Some(Restart::Background));
 }
